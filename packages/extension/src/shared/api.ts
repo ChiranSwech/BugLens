@@ -82,6 +82,7 @@ export interface SessionEvent {
   timestamp: string;
   valueMasked?: string;
   cssSelector?: string;
+  xPath?: string;
   pageUrl?: string;
   pageTitle?: string;
   fromUrl?: string;
@@ -98,10 +99,12 @@ export interface NetworkLog {
   type: string;
   duration: number | null;
   startTime: number;
+  wallTime?: number;
   requestHeaders: Record<string, string>;
   responseHeaders: Record<string, string>;
   failed: boolean;
   errorText?: string;
+  requestBody?: string;
   responseBody?: string;
 }
 

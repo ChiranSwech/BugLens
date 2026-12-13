@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { authenticate } from '../middleware/authenticate.js';
 import { auditLog } from '../middleware/audit.js';
 import { query } from '../db/pool.js';
+import { redis } from '../db/redis.js';
 import { CreateSessionSchema, UpdateSessionSchema, AppendEventsSchema } from '@buglens/shared';
 
 export async function sessionRoutes(app: FastifyInstance) {
@@ -78,9 +79,17 @@ export async function sessionRoutes(app: FastifyInstance) {
       return reply.status(404).send({ title: 'Active session not found', status: 404 });
     }
 
-    // Events stored in session's device_fingerprint JSONB for now;
-    // in v1.x, they'll have their own table for fast replay queries
-    // For now, just acknowledge receipt (steps are submitted with the bug)
+    try {
+      const serialized = body.data.events.map((ev) => JSON.stringify(ev));
+      if (serialized.length > 0) {
+        const cacheKey = `buglens:session:${id}:events`;
+        await redis.rpush(cacheKey, ...serialized);
+        await redis.expire(cacheKey, 4 * 60 * 60);
+      }
+    } catch (err) {
+      request.log.debug({ err, sessionId: id }, 'Session event buffer Redis persistence skipped');
+    }
+
     reply.status(202).send({ received: body.data.events.length });
   });
 }

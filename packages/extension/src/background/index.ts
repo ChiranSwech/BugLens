@@ -12,6 +12,12 @@
  */
 
 import type { CreateSession } from '@buglens/shared';
+import {
+  computeScaledClickCoordinates,
+  encodeJsonAsDataUrl,
+  isAllowedExtensionCallbackUrl,
+  isJwtExpired,
+} from '../shared/securityHelpers';
 
 const DEFAULT_API_BASE = (import.meta.env.VITE_API_BASE_URL as string) || 'https://buglens-j6v1.onrender.com';
 let API_BASE = DEFAULT_API_BASE;
@@ -39,6 +45,9 @@ interface Message {
   | 'LOGOUT'
   | 'GET_AUTH'
   | 'START_SESSION'
+  | 'START_LOCAL_SESSION'
+  | 'PROMOTE_LOCAL_SESSION'
+  | 'CLEAR_SESSION_DATA'
   | 'END_SESSION'
   | 'SUBMIT_BUG'
   | 'EVENTS_BATCH'
@@ -50,6 +59,7 @@ interface Message {
   | 'STEP_COUNT_UPDATED'
   | 'CAPTURE_SCREENSHOT'
   | 'GET_SCREENSHOTS'
+  | 'UPDATE_SCREENSHOT'
   | 'CLEAR_SCREENSHOTS'
   | 'DELETE_STEP'
   | 'GENERATE_AI_CONTENT'
@@ -61,7 +71,16 @@ interface Message {
   | 'CREATE_AZURE_WORK_ITEM'
   | 'SEND_SLACK_NOTIFICATION'
   | 'CAPTURE_STEP_SCREENSHOT'
-  | 'OPEN_SIDE_PANEL';
+  | 'OPEN_SIDE_PANEL'
+  | 'FINISH_AND_OPEN_SIDE_PANEL'
+  | 'START_ELEMENT_PICKER'
+  | 'STOP_ELEMENT_PICKER'
+  | 'TOGGLE_INSPECTOR_FREEZE'
+  | 'GET_INSPECTOR_STATE'
+  | 'SCAN_PAGE_ELEMENTS'
+  | 'VERIFY_ELEMENT_LOCATOR'
+  | 'ELEMENT_PICKED'
+  | 'INSPECTOR_STATE_CHANGED';
   payload?: unknown;
 }
 
@@ -82,7 +101,19 @@ interface ScreenshotQueueItem {
   windowId: number;
   clickX?: number;
   clickY?: number;
-  elementRect?: { x: number; y: number; width: number; height: number };
+  viewportWidth?: number;
+  viewportHeight?: number;
+  devicePixelRatio?: number;
+  elementRect?: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    scrollX?: number;
+    scrollY?: number;
+    viewportX?: number;
+    viewportY?: number;
+  };
 }
 let screenshotQueue: Array<ScreenshotQueueItem> = [];
 let isProcessingQueue = false;
@@ -100,12 +131,54 @@ interface NetworkLogEntry {
   type: string;
   duration: number | null;
   startTime: number;
+  wallTime?: number;
   requestHeaders: Record<string, string>;
   responseHeaders: Record<string, string>;
   failed: boolean;
   errorText?: string;
   requestBody?: string;
   responseBody?: string;
+  pageUrl?: string;
+  pageTitle?: string;
+}
+
+const tabPageContext = new Map<number, { url: string; title: string }>();
+let debuggerAttachLock: Promise<void> = Promise.resolve();
+
+function isTrackablePageUrl(url?: string | null): url is string {
+  if (!url) return false;
+  return (
+    !url.startsWith('chrome://') &&
+    !url.startsWith('chrome-extension://') &&
+    !url.startsWith('edge://') &&
+    !url.startsWith('devtools://') &&
+    !url.startsWith('about:') &&
+    !url.startsWith('view-source:')
+  );
+}
+
+function normalizeNavComparisonUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const hash = parsed.hash && parsed.hash !== '#' ? parsed.hash : '';
+    return `${parsed.origin}${parsed.pathname}${parsed.search}${hash}`;
+  } catch {
+    return url;
+  }
+}
+
+function updateTabPageContext(tabId: number | undefined, url?: string | null, title?: string | null): void {
+  if (typeof tabId !== 'number' || !isTrackablePageUrl(url)) return;
+  const existing = tabPageContext.get(tabId);
+  const nextTitle = typeof title === 'string' && title.trim() ? title.trim() : (existing?.title ?? '');
+  tabPageContext.set(tabId, { url, title: nextTitle });
+}
+
+async function queryBestActiveTab(): Promise<chrome.tabs.Tab | undefined> {
+  const current = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (current[0]?.id && isTrackablePageUrl(current[0].url)) return current[0];
+  const lastFocused = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  return lastFocused[0] ?? current[0];
 }
 
 interface ConsoleLogEntry {
@@ -128,16 +201,17 @@ let stateLoadedPromise: Promise<void> | null = null;
 async function loadState(): Promise<void> {
   const local = await chrome.storage.local.get([
     'accessToken', 'refreshToken', 'currentSessionId', 'lastSessionId', 'isPaused', 'stepCount',
-    'sessionEvents', 'sessionScreenshots', 'networkLogs',
+    'sessionEvents', 'sessionScreenshots', 'networkLogs', 'consoleLogs',
   ]);
   accessToken = (local['accessToken'] as string) ?? null;
   currentSessionId = (local['currentSessionId'] as string) ?? null;
   lastSessionId = (local['lastSessionId'] as string) ?? null;
   isPaused = (local['isPaused'] as boolean) ?? false;
-  stepCount = (local['stepCount'] as number) ?? 0;
   sessionEvents = (local['sessionEvents'] as unknown[]) ?? [];
+  stepCount = sessionEvents.length > 0 ? sessionEvents.length : ((local['stepCount'] as number) ?? 0);
   sessionScreenshots = (local['sessionScreenshots'] as Record<number, string>) ?? {};
   networkLogs = (local['networkLogs'] as NetworkLogEntry[]) ?? [];
+  consoleLogs = (local['consoleLogs'] as ConsoleLogEntry[]) ?? [];
 
   // Backward compatibility check for chrome.storage.session
   if (!accessToken) {
@@ -148,10 +222,10 @@ async function loadState(): Promise<void> {
     }
   }
 
-  // Auto-refresh token if accessToken is missing but refreshToken exists
+  // Auto-refresh token in background without blocking local recording wakeup
   const refreshToken = local['refreshToken'] as string | undefined;
   if (!accessToken && refreshToken) {
-    await refreshAccessToken();
+    refreshAccessToken().catch(() => { });
   }
 }
 
@@ -171,7 +245,7 @@ async function broadcastStateChange(): Promise<void> {
       stepCount,
       isAuthenticated: !!accessToken,
     },
-  }).catch(() => {});
+  }).catch(() => { });
 
   // Broadcast to all tabs so in-page recording widget stays in sync across pages
   try {
@@ -185,31 +259,105 @@ async function broadcastStateChange(): Promise<void> {
             isPaused,
             stepCount,
           },
-        }).catch(() => {});
+        }).catch(() => { });
       }
     }
-  } catch {}
+  } catch { }
+}
+
+const MAX_NETWORK_LOGS = 400;
+const MAX_CONSOLE_LOGS = 300;
+const MAX_RESPONSE_BODY_CHARS = 12000;
+let networkPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let consolePersistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function pushNetworkLogEntry(entry: NetworkLogEntry): void {
+  if (networkLogs.length >= MAX_NETWORK_LOGS) {
+    const dropIdx = networkLogs.findIndex((l) => !l.failed && (l.status === null || l.status < 400));
+    networkLogs.splice(dropIdx !== -1 ? dropIdx : 0, 1);
+  }
+  networkLogs.push(entry);
+  scheduleNetworkLogsPersist();
+}
+
+function pushConsoleLogEntry(entry: ConsoleLogEntry): void {
+  if (consoleLogs.length >= MAX_CONSOLE_LOGS) {
+    const dropIdx = consoleLogs.findIndex((c) => c.type !== 'error' && c.type !== 'exception');
+    consoleLogs.splice(dropIdx !== -1 ? dropIdx : 0, 1);
+  }
+  consoleLogs.push(entry);
+  scheduleConsoleLogsPersist();
+}
+
+function scheduleNetworkLogsPersist(): void {
+  if (networkPersistTimer !== null) return;
+  networkPersistTimer = setTimeout(() => {
+    networkPersistTimer = null;
+    chrome.storage.local.set({ networkLogs }).catch(() => { });
+  }, 350);
+}
+
+function scheduleConsoleLogsPersist(): void {
+  if (consolePersistTimer !== null) return;
+  consolePersistTimer = setTimeout(() => {
+    consolePersistTimer = null;
+    chrome.storage.local.set({ consoleLogs }).catch(() => { });
+  }, 400);
+}
+
+async function flushDeferredLogPersists(flushNetwork = true, flushConsole = true): Promise<void> {
+  const payload: Record<string, unknown> = {};
+  if (flushNetwork && networkPersistTimer !== null) {
+    clearTimeout(networkPersistTimer);
+    networkPersistTimer = null;
+    payload['networkLogs'] = networkLogs;
+  }
+  if (flushConsole && consolePersistTimer !== null) {
+    clearTimeout(consolePersistTimer);
+    consolePersistTimer = null;
+    payload['consoleLogs'] = consoleLogs;
+  }
+  if (Object.keys(payload).length > 0) {
+    await chrome.storage.local.set(payload).catch(() => { });
+  }
 }
 
 async function saveSessionId(id: string | null): Promise<void> {
+  if (networkPersistTimer !== null) {
+    clearTimeout(networkPersistTimer);
+    networkPersistTimer = null;
+  }
+  if (consolePersistTimer !== null) {
+    clearTimeout(consolePersistTimer);
+    consolePersistTimer = null;
+  }
   if (id) {
     currentSessionId = id;
     lastSessionId = id;
+    isPaused = false;
     stepCount = 0;
     sessionEvents = [];
     sessionScreenshots = {};
+    pendingScreenshots = {};
+    screenshotQueue = [];
     networkLogs = [];
+    consoleLogs = [];
+    pendingRequests.clear();
+    tabPageContext.clear();
     await chrome.storage.local.set({
       currentSessionId: id,
       lastSessionId: id,
+      isPaused: false,
       stepCount,
       sessionEvents,
       sessionScreenshots,
       networkLogs,
+      consoleLogs,
     });
   } else {
     currentSessionId = null;
-    await chrome.storage.local.set({ currentSessionId: null });
+    isPaused = false;
+    await chrome.storage.local.set({ currentSessionId: null, isPaused: false });
   }
   broadcastStateChange();
 }
@@ -220,11 +368,10 @@ async function savePausedState(paused: boolean): Promise<void> {
   broadcastStateChange();
 }
 
-async function incrementStepCount(count: number): Promise<void> {
-  stepCount += count;
+async function syncStepCount(): Promise<void> {
+  stepCount = sessionEvents.length;
   await chrome.storage.local.set({ stepCount });
   chrome.runtime.sendMessage({ type: 'STEP_COUNT_UPDATED', payload: { stepCount } }).catch(() => { });
-  broadcastStateChange();
 }
 
 // ─── Token management ─────────────────────────────────────────────────────────
@@ -237,6 +384,7 @@ async function saveToken(token: string, refreshToken?: string): Promise<void> {
   }
   await chrome.storage.local.set(updates);
   await chrome.storage.session.set({ accessToken: token });
+  await broadcastStateChange();
 }
 
 async function clearTokens(): Promise<void> {
@@ -289,26 +437,69 @@ async function refreshAccessToken(): Promise<string | null> {
 
 // ─── Google OAuth login ───────────────────────────────────────────────────────
 
-// Tab navigation listener for fallback login flow
+interface PendingTabLogin {
+  tabId?: number;
+  resolve: (result: { success: boolean; error?: string }) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+let pendingTabLogin: PendingTabLogin | null = null;
+
+function resolvePendingTabLogin(result: { success: boolean; error?: string }): void {
+  if (!pendingTabLogin) return;
+  const pending = pendingTabLogin;
+  pendingTabLogin = null;
+  clearTimeout(pending.timer);
+  pending.resolve(result);
+}
+
+// Tab navigation listener strictly scoped to our own extension's OAuth callback origin
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
-  if (changeInfo.url) {
-    const urlStr = changeInfo.url;
-    if (urlStr.includes('access_token=') && (urlStr.includes('chromiumapp.org') || urlStr.includes('chrome-extension://'))) {
-      try {
-        const url = new URL(urlStr);
-        const token = url.searchParams.get('access_token');
-        const refreshToken = url.searchParams.get('refresh_token');
-        if (token) {
-          await saveToken(token, refreshToken ?? undefined);
-          console.log('[Background] Tokens captured from tab callback successfully');
-          chrome.tabs.remove(tabId).catch(() => {});
-        }
-      } catch (e) {
-        console.error('[Background] Failed to parse token from tab callback:', e);
-      }
+  if (!changeInfo.url) return;
+  const urlStr = changeInfo.url;
+  if (!isAllowedExtensionCallbackUrl(urlStr, chrome.runtime.id)) return;
+  if (pendingTabLogin?.tabId !== undefined && pendingTabLogin.tabId !== tabId) return;
+
+  try {
+    const url = new URL(urlStr);
+    const token = url.searchParams.get('access_token');
+    const refreshToken = url.searchParams.get('refresh_token');
+    if (token) {
+      await saveToken(token, refreshToken ?? undefined);
+      console.log('[Background] Tokens captured from tab callback successfully');
+      resolvePendingTabLogin({ success: true });
+      chrome.tabs.remove(tabId).catch(() => { });
     }
+  } catch (e) {
+    console.error('[Background] Failed to parse token from tab callback:', e);
   }
 });
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (pendingTabLogin && pendingTabLogin.tabId === tabId) {
+    resolvePendingTabLogin({ success: false, error: 'Google sign-in tab was closed before completion.' });
+  }
+});
+
+async function startTabOAuthFallback(fullAuthUrl: string): Promise<{ success: boolean; error?: string }> {
+  if (pendingTabLogin) {
+    resolvePendingTabLogin({ success: false, error: 'Superseded by a newer login attempt.' });
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolvePendingTabLogin({ success: false, error: 'Google sign-in timed out. Please try again.' });
+    }, 3 * 60_000);
+
+    pendingTabLogin = { resolve, timer };
+    chrome.tabs.create({ url: fullAuthUrl }).then((createdTab) => {
+      if (pendingTabLogin && createdTab?.id !== undefined) {
+        pendingTabLogin.tabId = createdTab.id;
+      }
+    }).catch((createErr: Error) => {
+      resolvePendingTabLogin({ success: false, error: createErr?.message || 'Unable to open Google sign-in tab.' });
+    });
+  });
+}
 
 async function login(): Promise<{ success: boolean; error?: string }> {
   const cleanBase = API_BASE.replace(/\/+$/, '');
@@ -325,15 +516,17 @@ async function login(): Promise<{ success: boolean; error?: string }> {
       interactive: true,
     });
   } catch (err: any) {
-    console.warn('[Background] launchWebAuthFlow warning, launching tab fallback:', err?.message);
-    await chrome.tabs.create({ url: fullAuthUrl });
-    return { success: true };
+    const errMsg = String(err?.message || '');
+    if (/user did not approve|canceled|cancelled/i.test(errMsg)) {
+      return { success: false, error: 'Google sign-in was cancelled.' };
+    }
+    console.warn('[Background] launchWebAuthFlow warning, launching tab fallback:', errMsg);
+    return startTabOAuthFallback(fullAuthUrl);
   }
 
   if (!responseUrl) {
     console.warn('[Background] No response URL from launchWebAuthFlow, launching tab fallback');
-    await chrome.tabs.create({ url: fullAuthUrl });
-    return { success: true };
+    return startTabOAuthFallback(fullAuthUrl);
   }
 
   const url = new URL(responseUrl);
@@ -392,6 +585,7 @@ async function apiCall<T>(
         ...options.headers,
         Authorization: `Bearer ${newToken}`,
         'Content-Type': 'application/json',
+        'X-Request-ID': crypto.randomUUID(),
       },
     });
 
@@ -483,7 +677,7 @@ async function captureScreenshot(tabId?: number, overrideStepIndex?: number): Pr
       stepIndex = sessionEvents.length - 1;
       sessionScreenshots[stepIndex] = dataUrl;
       await chrome.storage.local.set({ sessionEvents, sessionScreenshots });
-      await incrementStepCount(1);
+      await syncStepCount();
     } else {
       // Recapture for existing step
       sessionScreenshots[stepIndex] = dataUrl;
@@ -511,7 +705,10 @@ async function annotateClickOnScreenshot(
   dataUrl: string,
   clickX: number,
   clickY: number,
-  elementRect?: { x: number; y: number; width: number; height: number }
+  elementRect?: ScreenshotQueueItem['elementRect'],
+  viewportWidth?: number,
+  viewportHeight?: number,
+  devicePixelRatio?: number
 ): Promise<string> {
   try {
     const res = await fetch(dataUrl);
@@ -522,44 +719,53 @@ async function annotateClickOnScreenshot(
     const ctx = canvas.getContext('2d')!;
     ctx.drawImage(bitmap, 0, 0);
 
+    const scaled = computeScaledClickCoordinates({
+      bitmapWidth: bitmap.width,
+      bitmapHeight: bitmap.height,
+      clickX,
+      clickY,
+      viewportWidth,
+      viewportHeight,
+      devicePixelRatio,
+      elementRect,
+    });
+
     // Draw element highlight box if we have the rect
-    if (elementRect && elementRect.width > 0 && elementRect.height > 0) {
-      const ex = elementRect.x - elementRect.x; // already absolute
+    if (scaled.rect) {
       ctx.strokeStyle = 'rgba(124, 77, 255, 0.9)';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = Math.max(2, 3 * scaled.scale);
       ctx.setLineDash([]);
       ctx.strokeRect(
-        elementRect.x,
-        elementRect.y,
-        elementRect.width,
-        elementRect.height
+        scaled.rect.x,
+        scaled.rect.y,
+        scaled.rect.width,
+        scaled.rect.height
       );
       ctx.fillStyle = 'rgba(124, 77, 255, 0.12)';
-      ctx.fillRect(elementRect.x, elementRect.y, elementRect.width, elementRect.height);
-      void ex;
+      ctx.fillRect(scaled.rect.x, scaled.rect.y, scaled.rect.width, scaled.rect.height);
     }
 
-    // Draw click ripple rings at the click point
-    const cx = clickX;
-    const cy = clickY;
+    // Draw click ripple rings at the scaled click point
+    const cx = scaled.clickX;
+    const cy = scaled.clickY;
 
     // Outer pulsing ring
     ctx.beginPath();
-    ctx.arc(cx, cy, 22, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 22 * scaled.scale, 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(124, 77, 255, 0.5)';
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = Math.max(1.5, 2.5 * scaled.scale);
     ctx.stroke();
 
     // Middle ring
     ctx.beginPath();
-    ctx.arc(cx, cy, 13, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 13 * scaled.scale, 0, Math.PI * 2);
     ctx.strokeStyle = 'rgba(124, 77, 255, 0.8)';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = Math.max(1.5, 2 * scaled.scale);
     ctx.stroke();
 
     // Inner filled dot
     ctx.beginPath();
-    ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 5 * scaled.scale, 0, Math.PI * 2);
     ctx.fillStyle = '#7c4dff';
     ctx.fill();
 
@@ -580,7 +786,7 @@ async function processQueue(): Promise<void> {
   isProcessingQueue = true;
 
   const item = screenshotQueue.shift()!;
-  const { eventId, windowId, clickX, clickY, elementRect } = item;
+  const { eventId, windowId, clickX, clickY, elementRect, viewportWidth, viewportHeight, devicePixelRatio } = item;
 
   try {
     // Capture step screenshot
@@ -591,7 +797,15 @@ async function processQueue(): Promise<void> {
 
     // Annotate click position on the screenshot if coordinates are available
     if (clickX !== undefined && clickY !== undefined) {
-      dataUrl = await annotateClickOnScreenshot(dataUrl, clickX, clickY, elementRect);
+      dataUrl = await annotateClickOnScreenshot(
+        dataUrl,
+        clickX,
+        clickY,
+        elementRect,
+        viewportWidth,
+        viewportHeight,
+        devicePixelRatio
+      );
     }
 
     const index = sessionEvents.findIndex((ev: any) => ev.eventId === eventId);
@@ -619,36 +833,47 @@ async function processQueue(): Promise<void> {
 // ─── Network Log Capture (chrome.debugger) ───────────────────────────────────
 
 async function attachDebugger(tabId: number): Promise<void> {
-  if (debuggerTabId === tabId) {
+  const runAttach = async () => {
     try {
+      const tabInfo = await chrome.tabs.get(tabId).catch(() => null);
+      if (tabInfo) {
+        if (!isTrackablePageUrl(tabInfo.url)) return;
+        updateTabPageContext(tabId, tabInfo.url, tabInfo.title);
+      }
+
+      if (debuggerTabId === tabId) {
+        try {
+          await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
+          await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
+          return;
+        } catch {
+          debuggerTabId = null;
+        }
+      }
+
+      // Detach from previous tab if any
+      if (debuggerTabId !== null && debuggerTabId !== tabId) {
+        try {
+          await chrome.debugger.detach({ tabId: debuggerTabId });
+        } catch { }
+        debuggerTabId = null;
+      }
+
+      await chrome.debugger.attach({ tabId }, '1.3');
+      debuggerTabId = tabId;
+
       await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
       await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
-      return;
-    } catch {
-      debuggerTabId = null;
+
+      console.log(`[BugLens] Debugger attached to tab ${tabId} for network/console capture`);
+    } catch (err) {
+      console.warn('[BugLens] Could not attach debugger (network logs disabled):', err);
+      if (debuggerTabId === tabId) debuggerTabId = null;
     }
-  }
+  };
 
-  // Detach from previous tab if any
-  if (debuggerTabId !== null && debuggerTabId !== tabId) {
-    try {
-      await chrome.debugger.detach({ tabId: debuggerTabId });
-    } catch {}
-    debuggerTabId = null;
-  }
-
-  try {
-    await chrome.debugger.attach({ tabId }, '1.3');
-    debuggerTabId = tabId;
-
-    await chrome.debugger.sendCommand({ tabId }, 'Network.enable', {});
-    await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable', {});
-
-    console.log(`[BugLens] Debugger attached to tab ${tabId} for network/console capture`);
-  } catch (err) {
-    console.warn('[BugLens] Could not attach debugger (network logs disabled):', err);
-    debuggerTabId = null;
-  }
+  debuggerAttachLock = debuggerAttachLock.then(runAttach, runAttach);
+  return debuggerAttachLock;
 }
 
 async function detachDebugger(): Promise<void> {
@@ -667,7 +892,7 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
   if (method === 'Runtime.consoleAPICalled') {
     const text = params.args?.map((a: any) => a.value || a.description || '').join(' ');
     const stack = params.stackTrace?.callFrames?.[0];
-    consoleLogs.push({
+    pushConsoleLogEntry({
       type: params.type as ConsoleLogEntry['type'],
       text,
       url: stack?.url,
@@ -675,12 +900,11 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
       column: stack?.columnNumber,
       timestamp: params.timestamp,
     });
-    chrome.storage.local.set({ consoleLogs }).catch(() => {});
   }
 
   if (method === 'Runtime.exceptionThrown') {
     const text = params.exceptionDetails.exception?.description || params.exceptionDetails.text;
-    consoleLogs.push({
+    pushConsoleLogEntry({
       type: 'exception',
       text,
       url: params.exceptionDetails.url,
@@ -688,10 +912,17 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
       column: params.exceptionDetails.columnNumber,
       timestamp: params.timestamp,
     });
-    chrome.storage.local.set({ consoleLogs }).catch(() => {});
   }
 
   if (method === 'Network.requestWillBeSent') {
+    const reqTabId = (source && 'tabId' in source && source.tabId) ? source.tabId : debuggerTabId;
+    const pageCtx = typeof reqTabId === 'number' ? tabPageContext.get(reqTabId) : undefined;
+    const docUrl = typeof params.documentURL === 'string' && isTrackablePageUrl(params.documentURL)
+      ? params.documentURL
+      : undefined;
+    const attributedPageUrl = params.type === 'Document'
+      ? (docUrl || pageCtx?.url)
+      : (pageCtx?.url || docUrl);
     const entry: NetworkLogEntry = {
       id: params.requestId,
       method: params.request?.method ?? 'GET',
@@ -701,10 +932,13 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
       type: params.type ?? 'Other',
       duration: null,
       startTime: params.timestamp * 1000,
+      wallTime: params.wallTime ? params.wallTime * 1000 : Date.now(),
       requestHeaders: params.request?.headers ?? {},
       responseHeaders: {},
       failed: false,
       requestBody: params.request?.postData,
+      ...(attributedPageUrl ? { pageUrl: attributedPageUrl } : {}),
+      ...(pageCtx?.title ? { pageTitle: pageCtx.title } : {}),
     };
     pendingRequests.set(params.requestId, entry);
   }
@@ -730,13 +964,18 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
       }
 
       const finalizeNetworkLog = () => {
-        networkLogs.push(entry);
         pendingRequests.delete(params.requestId);
-        chrome.storage.local.set({ networkLogs }).catch(() => { });
+        pushNetworkLogEntry(entry);
       };
 
+      const shouldCaptureBody =
+        entry.failed ||
+        (entry.status !== null && entry.status >= 400) ||
+        entry.type === 'XHR' ||
+        entry.type === 'Fetch';
+
       const targetTabId = (source && 'tabId' in source && source.tabId) ? source.tabId : debuggerTabId;
-      if (targetTabId) {
+      if (targetTabId && shouldCaptureBody) {
         chrome.debugger.sendCommand({ tabId: targetTabId }, 'Network.getResponseBody', { requestId: params.requestId })
           .then((res: any) => {
             if (res?.body) {
@@ -748,7 +987,10 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
                   // Fall back to original body if atob fails
                 }
               }
-              entry.responseBody = bodyContent.length > 50000 ? bodyContent.substring(0, 50000) + '... [TRUNCATED]' : bodyContent;
+              entry.responseBody =
+                bodyContent.length > MAX_RESPONSE_BODY_CHARS
+                  ? bodyContent.substring(0, MAX_RESPONSE_BODY_CHARS) + '... [TRUNCATED]'
+                  : bodyContent;
             }
             finalizeNetworkLog();
           })
@@ -765,42 +1007,92 @@ chrome.debugger.onEvent.addListener((source, method, params: any) => {
       entry.failed = true;
       entry.errorText = params.errorText || 'Connection or transport failure';
       entry.duration = params.timestamp * 1000 - entry.startTime;
-      networkLogs.push(entry);
       pendingRequests.delete(params.requestId);
-      chrome.storage.local.set({ networkLogs }).catch(() => { });
+      pushNetworkLogEntry(entry);
     }
   }
 });
 
 // Listen for debugger detach events (e.g. cross-origin navigation, devtools opened)
-chrome.debugger.onDetach.addListener((source, reason) => {
+chrome.debugger.onDetach.addListener(async (source, reason) => {
+  await ensureStateLoaded();
   console.warn(`[BugLens] Debugger detached from tab ${source.tabId}: ${reason}`);
   if (debuggerTabId === source.tabId) {
     debuggerTabId = null;
-    if (currentSessionId && source.tabId) {
-      attachDebugger(source.tabId).catch(() => {});
+    if (currentSessionId && source.tabId && reason !== 'canceled_by_user' && reason !== 'target_closed') {
+      attachDebugger(source.tabId).catch(() => { });
     }
   }
 });
 
 // Auto-attach debugger when user switches active tabs or navigates to a new URL while recording
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  await ensureStateLoaded();
   if (currentSessionId) {
-    await attachDebugger(activeInfo.tabId);
+    const tab = await chrome.tabs.get(activeInfo.tabId).catch(() => null);
+    if (tab && isTrackablePageUrl(tab.url)) {
+      updateTabPageContext(activeInfo.tabId, tab.url, tab.title);
+      await attachDebugger(activeInfo.tabId);
+    }
   }
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  await ensureStateLoaded();
   if (!currentSessionId) return;
+
+  const candidateUrl = changeInfo.url || tab.url;
+  const prevPageUrl = tabPageContext.get(tabId)?.url;
+  if (candidateUrl && isTrackablePageUrl(candidateUrl)) {
+    updateTabPageContext(tabId, candidateUrl, changeInfo.title ?? tab.title);
+  }
+
+  // Record cross-page navigation step cleanly when URL changes on active unpaused tab
+  if (
+    tab.active &&
+    !isPaused &&
+    changeInfo.url &&
+    isTrackablePageUrl(changeInfo.url) &&
+    prevPageUrl &&
+    normalizeNavComparisonUrl(prevPageUrl) !== normalizeNavComparisonUrl(changeInfo.url)
+  ) {
+    const targetNorm = normalizeNavComparisonUrl(changeInfo.url);
+    const nowMs = Date.now();
+    const recentlyLogged = sessionEvents.some((ev: any) => {
+      if (ev?.actionType !== 'NAVIGATE') return false;
+      const evTarget = ev.toUrl || ev.pageUrl;
+      if (!evTarget || normalizeNavComparisonUrl(evTarget) !== targetNorm) return false;
+      const ts = ev.timestamp ? Date.parse(ev.timestamp) : 0;
+      return Math.abs(nowMs - ts) < 2500;
+    });
+    if (!recentlyLogged) {
+      sessionEvents.push({
+        eventId: crypto.randomUUID(),
+        actionType: 'NAVIGATE',
+        elementLabel: changeInfo.url,
+        cssSelector: '',
+        valueMasked: '',
+        fromUrl: prevPageUrl,
+        toUrl: changeInfo.url,
+        pageUrl: changeInfo.url,
+        pageTitle: tab.title || '',
+        timestamp: new Date(nowMs).toISOString(),
+      });
+      await chrome.storage.local.set({ sessionEvents });
+      await syncStepCount();
+    }
+  }
 
   // On page navigation or reload:
   if (tab.active && (changeInfo.status === 'loading' || changeInfo.status === 'complete')) {
-    await attachDebugger(tabId);
+    if (isTrackablePageUrl(candidateUrl)) {
+      await attachDebugger(tabId);
+    }
   }
 
   if (changeInfo.status === 'complete' && tab.url) {
     // Sync state to newly loaded page
-    if (!tab.url.startsWith('chrome://') && !tab.url.startsWith('chrome-extension://') && !tab.url.startsWith('edge://')) {
+    if (isTrackablePageUrl(tab.url)) {
       chrome.tabs.sendMessage(tabId, {
         type: 'RECORDING_STATE_CHANGED',
         payload: {
@@ -822,8 +1114,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
               isPaused,
               stepCount,
             },
-          }).catch(() => {});
-        } catch {}
+          }).catch(() => { });
+        } catch { }
       });
     }
   }
@@ -834,11 +1126,12 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 // ─── Commands (keyboard shortcuts) ───────────────────────────────────────────
 
 chrome.commands.onCommand.addListener(async (command) => {
+  await ensureStateLoaded();
   if (command === 'capture-screenshot') {
     if (!currentSessionId || isPaused) return;
 
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const tabId = tabs[0]?.id;
+    const activeTab = await queryBestActiveTab();
+    const tabId = activeTab?.id;
     if (!tabId) return;
 
     const result = await captureScreenshot(tabId);
@@ -851,34 +1144,62 @@ chrome.commands.onCommand.addListener(async (command) => {
   }
 
   if (command === 'pause-resume-recording') {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tabs[0]?.id) {
-      if (isPaused) {
-        await savePausedState(false);
-        chrome.tabs.sendMessage(tabs[0].id, { type: 'RESUME_RECORDING' }).catch(() => { });
-      } else {
-        await savePausedState(true);
-        chrome.tabs.sendMessage(tabs[0].id, { type: 'PAUSE_RECORDING' }).catch(() => { });
+    if (!currentSessionId) return;
+    const activeTab = await queryBestActiveTab();
+    if (isPaused) {
+      await savePausedState(false);
+      if (activeTab?.id) {
+        chrome.tabs.sendMessage(activeTab.id, { type: 'RESUME_RECORDING' }).catch(() => { });
       }
-      chrome.runtime.sendMessage({
-        type: 'STEP_COUNT_UPDATED',
-        payload: { stepCount, isPaused },
-      }).catch(() => { });
+    } else {
+      await savePausedState(true);
+      if (activeTab?.id) {
+        chrome.tabs.sendMessage(activeTab.id, { type: 'PAUSE_RECORDING' }).catch(() => { });
+      }
     }
+    chrome.runtime.sendMessage({
+      type: 'STEP_COUNT_UPDATED',
+      payload: { stepCount, isPaused },
+    }).catch(() => { });
+  }
+
+  if (command === 'freeze-inspector') {
+    await sendToActiveTab('TOGGLE_INSPECTOR_FREEZE');
   }
 });
+
+async function sendToActiveTab(type: string, payload?: unknown): Promise<unknown> {
+  const tab = await queryBestActiveTab();
+  const tabId = tab?.id;
+  if (!tabId) return { error: 'No active browser tab found.' };
+  const url = tab.url ?? '';
+  if (!isTrackablePageUrl(url)) {
+    return { error: 'Cannot inspect browser internal pages (chrome://, edge://).' };
+  }
+  try {
+    return await chrome.tabs.sendMessage(tabId, { type, payload });
+  } catch {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+      return await chrome.tabs.sendMessage(tabId, { type, payload });
+    } catch (err: any) {
+      return { error: err?.message || 'Unable to inject inspector into this page.' };
+    }
+  }
+}
 
 // ─── Direct BYOK AI Generators ─────────────────────────────────────────────
 
 async function generateDefectWithOpenAI(
   apiKey: string,
+  model: string = 'gpt-4o-mini',
   payload: {
     steps: any[];
     networkLogs?: any[];
     consoleLogs?: any[];
     screenshots?: Array<{ stepIndex: number; dataUrl: string }>;
-    bugUrl?: string;
-    testData?: string;
+    bugUrl?: string | undefined;
+    testData?: string | undefined;
   }
 ): Promise<{
   title: string;
@@ -888,6 +1209,8 @@ async function generateDefectWithOpenAI(
   suggestedSeverity: string;
   stepsSummary: string;
   recommendedMainImageIndex: number | null;
+  provider: string;
+  model: string;
 }> {
   const steps = payload.steps || [];
   const failedNetwork = (payload.networkLogs || []).filter(
@@ -954,9 +1277,13 @@ Output a single JSON object with exactly these fields:
 
 Return ONLY valid JSON, no markdown formatting.`;
 
+  const chosenModel = (model || 'gpt-4o-mini').trim();
+  const isReasoning = chosenModel.startsWith('o1') || chosenModel.startsWith('o3');
+  const isO3Mini = chosenModel.startsWith('o3-mini');
+
   const userMessageContent: any[] = [{ type: 'text', text: promptText }];
 
-  if (screenshots.length > 0) {
+  if (!isO3Mini && screenshots.length > 0) {
     for (const shot of screenshots.slice(0, 2)) {
       if (shot.dataUrl && shot.dataUrl.startsWith('data:image/')) {
         userMessageContent.push({
@@ -970,18 +1297,24 @@ Return ONLY valid JSON, no markdown formatting.`;
     }
   }
 
+  const reqBody: any = {
+    model: chosenModel,
+    messages: [{ role: 'user', content: userMessageContent }],
+  };
+  if (isReasoning) {
+    reqBody.max_completion_tokens = 1500;
+  } else {
+    reqBody.temperature = 0.3;
+    reqBody.max_tokens = 1000;
+  }
+
   const response = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey.trim()}`,
     },
-    body: JSON.stringify({
-      model: 'gpt-4o-mini',
-      messages: [{ role: 'user', content: userMessageContent }],
-      temperature: 0.3,
-      max_tokens: 1000,
-    }),
+    body: JSON.stringify(reqBody),
   });
 
   if (!response.ok) {
@@ -989,7 +1322,7 @@ Return ONLY valid JSON, no markdown formatting.`;
     try {
       const errJson = await response.json();
       if (errJson?.error?.message) errMessage = errJson.error.message;
-    } catch {}
+    } catch { }
     throw new Error(errMessage);
   }
 
@@ -1011,18 +1344,21 @@ Return ONLY valid JSON, no markdown formatting.`;
     recommendedMainImageIndex: typeof parsed.recommendedMainImageIndex === 'number'
       ? parsed.recommendedMainImageIndex
       : (screenshots.length > 0 ? screenshots[screenshots.length - 1]?.stepIndex ?? null : null),
+    provider: 'OpenAI',
+    model: chosenModel,
   };
 }
 
 async function generateDefectWithClaude(
   apiKey: string,
+  model: string = 'claude-3-5-haiku-20241022',
   payload: {
     steps: any[];
     networkLogs?: any[];
     consoleLogs?: any[];
     screenshots?: Array<{ stepIndex: number; dataUrl: string }>;
-    bugUrl?: string;
-    testData?: string;
+    bugUrl?: string | undefined;
+    testData?: string | undefined;
   }
 ): Promise<{
   title: string;
@@ -1032,6 +1368,8 @@ async function generateDefectWithClaude(
   suggestedSeverity: string;
   stepsSummary: string;
   recommendedMainImageIndex: number | null;
+  provider: string;
+  model: string;
 }> {
   const steps = payload.steps || [];
   const failedNetwork = (payload.networkLogs || []).filter(
@@ -1118,6 +1456,8 @@ Return ONLY valid JSON, no markdown formatting.`;
     }
   }
 
+  const chosenModel = (model || 'claude-3-5-haiku-20241022').trim();
+
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -1127,8 +1467,8 @@ Return ONLY valid JSON, no markdown formatting.`;
       'anthropic-dangerous-direct-browser-access': 'true',
     },
     body: JSON.stringify({
-      model: 'claude-3-5-haiku-20241022',
-      max_tokens: 1000,
+      model: chosenModel,
+      max_tokens: 1200,
       messages: [{ role: 'user', content }],
     }),
   });
@@ -1138,7 +1478,7 @@ Return ONLY valid JSON, no markdown formatting.`;
     try {
       const errJson = await response.json();
       if (errJson?.error?.message) errMessage = errJson.error.message;
-    } catch {}
+    } catch { }
     throw new Error(errMessage);
   }
 
@@ -1160,22 +1500,12 @@ Return ONLY valid JSON, no markdown formatting.`;
     recommendedMainImageIndex: typeof parsed.recommendedMainImageIndex === 'number'
       ? parsed.recommendedMainImageIndex
       : (screenshots.length > 0 ? screenshots[screenshots.length - 1]?.stepIndex ?? null : null),
+    provider: 'Claude',
+    model: chosenModel,
   };
 }
 
 // ─── Message handler ──────────────────────────────────────────────────────────
-
-function isJwtExpired(token: string): boolean {
-  try {
-    const parts = token.split('.');
-    if (parts.length < 2) return true;
-    const payload = JSON.parse(atob(parts[1]));
-    if (!payload.exp) return false;
-    return payload.exp * 1000 < Date.now() + 30000;
-  } catch {
-    return false;
-  }
-}
 
 async function isUserAuthenticated(): Promise<boolean> {
   await ensureStateLoaded();
@@ -1207,7 +1537,7 @@ chrome.runtime.onMessage.addListener((message: Message, sender, sendResponse) =>
     const windowId = sender?.tab?.windowId;
 
     const openFallbackTab = () => {
-      chrome.tabs.create({ url: chrome.runtime.getURL('src/sidepanel/index.html') }).catch(() => {});
+      chrome.tabs.create({ url: chrome.runtime.getURL('src/sidepanel/index.html') }).catch(() => { });
     };
 
     if (tabId !== undefined) {
@@ -1245,8 +1575,27 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       return login();
 
     case 'LOGOUT': {
+      if (currentSessionId) {
+        const allTabs = await chrome.tabs.query({});
+        for (const tab of allTabs) {
+          if (tab.id) {
+            chrome.tabs.sendMessage(tab.id, { type: 'STOP_RECORDING' }).catch(() => { });
+          }
+        }
+        await saveSessionId(null);
+      }
       await detachDebugger();
-      await apiCall('/auth/logout', { method: 'POST' });
+      const stored = await chrome.storage.local.get('refreshToken');
+      const refreshToken = stored['refreshToken'] as string | undefined;
+      await fetch(`${API_BASE}/auth/logout`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: JSON.stringify(refreshToken ? { refreshToken } : {}),
+      }).catch(() => { });
       await clearTokens();
       return { success: true };
     }
@@ -1263,13 +1612,14 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
         body: JSON.stringify(payload),
       });
       if (result.ok) {
+        const activeTab = await queryBestActiveTab();
         await saveSessionId(result.data.id);
 
-        // Attach debugger for network capture
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (tabs[0]?.id) {
-          await attachDebugger(tabs[0].id);
+        if (activeTab?.id) {
+          updateTabPageContext(activeTab.id, activeTab.url, activeTab.title);
+          await attachDebugger(activeTab.id);
         }
+        await sendToActiveTab('START_RECORDING', { sid: currentSessionId }).catch(() => { });
 
         return { sessionId: currentSessionId };
       }
@@ -1286,25 +1636,40 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       return { error: 'Failed to start session', status: result.status };
     }
 
+    case 'START_LOCAL_SESSION': {
+      const localId = `local-${crypto.randomUUID()}`;
+      const activeTab = await queryBestActiveTab();
+      await saveSessionId(localId);
+
+      if (activeTab?.id) {
+        updateTabPageContext(activeTab.id, activeTab.url, activeTab.title);
+        await attachDebugger(activeTab.id);
+      }
+      await sendToActiveTab('START_RECORDING', { sid: currentSessionId }).catch(() => { });
+
+      return { sessionId: currentSessionId };
+    }
+
     case 'FINISH_AND_OPEN_SIDE_PANEL':
     case 'END_SESSION': {
-      if (currentSessionId) {
+      if (currentSessionId && !currentSessionId.startsWith('local-')) {
         const status = (message.payload as { status?: string })?.status ?? 'COMPLETED';
         await apiCall(`/v1/sessions/${currentSessionId}`, {
           method: 'PATCH',
           body: JSON.stringify({ status }),
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
-      // Persist final network logs
-      await chrome.storage.local.set({ networkLogs });
+      // Persist final network & console logs immediately
+      await flushDeferredLogPersists(true, true);
+      await chrome.storage.local.set({ networkLogs, consoleLogs });
 
       // Broadcast STOP_RECORDING to ALL tabs so recording banners are removed
       // even if the user navigated to a different page during the session.
       const allTabs = await chrome.tabs.query({});
       for (const tab of allTabs) {
         if (tab.id) {
-          chrome.tabs.sendMessage(tab.id, { type: 'STOP_RECORDING' }).catch(() => {});
+          chrome.tabs.sendMessage(tab.id, { type: 'STOP_RECORDING' }).catch(() => { });
         }
       }
 
@@ -1315,18 +1680,18 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
 
     case 'PAUSE_RECORDING': {
       await savePausedState(true);
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tabs[0]?.id) {
-        chrome.tabs.sendMessage(tabs[0].id, { type: 'PAUSE_RECORDING' }).catch(() => { });
+      const activeTab = await queryBestActiveTab();
+      if (activeTab?.id) {
+        chrome.tabs.sendMessage(activeTab.id, { type: 'PAUSE_RECORDING' }).catch(() => { });
       }
       return { paused: true };
     }
 
     case 'RESUME_RECORDING': {
       await savePausedState(false);
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tabs[0]?.id) {
-        chrome.tabs.sendMessage(tabs[0].id, { type: 'RESUME_RECORDING' }).catch(() => { });
+      const activeTab = await queryBestActiveTab();
+      if (activeTab?.id) {
+        chrome.tabs.sendMessage(activeTab.id, { type: 'RESUME_RECORDING' }).catch(() => { });
       }
       flushQueue().catch(console.error);
       return { paused: false };
@@ -1337,7 +1702,7 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       return {
         sessionId: currentSessionId,
         isPaused,
-        stepCount,
+        stepCount: sessionEvents.length > 0 ? sessionEvents.length : stepCount,
         isAuthenticated: auth,
       };
     }
@@ -1350,49 +1715,91 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
 
     case 'EVENTS_BATCH': {
       if (isPaused || !currentSessionId) return { queued: 0 };
-      const events = message.payload as unknown[];
-      if (!Array.isArray(events) || events.length === 0) return { queued: 0 };
+      const rawEvents = message.payload as unknown[];
+      if (!Array.isArray(rawEvents) || rawEvents.length === 0) return { queued: 0 };
 
-      sessionEvents.push(...events);
+      // Deduplicate NAVIGATE steps if tabs.onUpdated or content script already recorded same URL within 2.5s
+      const acceptedEvents: unknown[] = [];
+      for (const rawEv of rawEvents) {
+        const ev = rawEv as any;
+        if (ev?.actionType === 'NAVIGATE') {
+          const toUrl = ev.toUrl || ev.pageUrl;
+          if (toUrl) {
+            const targetNorm = normalizeNavComparisonUrl(toUrl);
+            const evTs = ev.timestamp ? Date.parse(ev.timestamp) : Date.now();
+            const isDup = [...sessionEvents, ...acceptedEvents].some((existing: any) => {
+              if (existing?.actionType !== 'NAVIGATE') return false;
+              const existingTarget = existing.toUrl || existing.pageUrl;
+              if (!existingTarget || normalizeNavComparisonUrl(existingTarget) !== targetNorm) return false;
+              const existingTs = existing.timestamp ? Date.parse(existing.timestamp) : 0;
+              return Math.abs(evTs - existingTs) < 2500;
+            });
+            if (isDup) continue;
+          }
+        }
+        acceptedEvents.push(rawEv);
+      }
+
+      if (acceptedEvents.length === 0) return { queued: 0 };
+
+      const startIndex = sessionEvents.length;
+      sessionEvents.push(...acceptedEvents);
+
+      // Update tracked tab page context from latest recorded step (handles SPA pushState immediately)
+      const latestEv = acceptedEvents[acceptedEvents.length - 1] as any;
+      if (sender?.tab?.id && latestEv?.pageUrl) {
+        updateTabPageContext(sender.tab.id, latestEv.toUrl || latestEv.pageUrl, latestEv.pageTitle);
+      }
 
       // Assign pending screenshots to newly received events
-      for (let i = 0; i < events.length; i++) {
-        const ev = events[i] as any;
-        const globalIndex = stepCount + i;
+      let screenshotAssigned = false;
+      for (let i = 0; i < acceptedEvents.length; i++) {
+        const ev = acceptedEvents[i] as any;
+        const globalIndex = startIndex + i;
         if (ev.eventId && pendingScreenshots[ev.eventId]) {
           sessionScreenshots[globalIndex] = pendingScreenshots[ev.eventId]!;
           delete pendingScreenshots[ev.eventId];
+          screenshotAssigned = true;
         }
       }
-      await chrome.storage.local.set({ sessionEvents, sessionScreenshots });
-      await incrementStepCount(events.length); // Immediately increment stepCount and broadcast to all tabs!
+      const batchStorageUpdate: Record<string, unknown> = { sessionEvents };
+      if (screenshotAssigned) {
+        batchStorageUpdate['sessionScreenshots'] = sessionScreenshots;
+      }
+      await chrome.storage.local.set(batchStorageUpdate);
+      await syncStepCount();
 
-      // Non-blocking background sync with backend server
-      apiCall(`/v1/sessions/${currentSessionId}/events`, {
-        method: 'POST',
-        body: JSON.stringify({ events }),
-      }).then((result) => {
-        if (!result.ok) {
-          enqueue(`/v1/sessions/${currentSessionId}/events`, 'POST', { events }).catch(() => {});
-        }
-      }).catch(() => {
-        enqueue(`/v1/sessions/${currentSessionId}/events`, 'POST', { events }).catch(() => {});
-      });
+      // Non-blocking background sync with backend server (skip for local-only sessions)
+      if (!currentSessionId.startsWith('local-')) {
+        apiCall(`/v1/sessions/${currentSessionId}/events`, {
+          method: 'POST',
+          body: JSON.stringify({ events: acceptedEvents }),
+        }).then((result) => {
+          if (!result.ok) {
+            enqueue(`/v1/sessions/${currentSessionId}/events`, 'POST', { events: acceptedEvents }).catch(() => { });
+          }
+        }).catch(() => {
+          enqueue(`/v1/sessions/${currentSessionId}/events`, 'POST', { events: acceptedEvents }).catch(() => { });
+        });
+      }
 
-      return { sent: events.length };
+      return { sent: acceptedEvents.length };
     }
 
     case 'CAPTURE_STEP_SCREENSHOT': {
       if (!currentSessionId || isPaused) return { error: 'No active session or recording is paused' };
-      const { eventId, clickX, clickY, elementRect } = message.payload as {
+      const { eventId, clickX, clickY, elementRect, viewportWidth, viewportHeight, devicePixelRatio } = message.payload as {
         eventId: string;
         clickX?: number;
         clickY?: number;
-        elementRect?: { x: number; y: number; width: number; height: number };
+        elementRect?: ScreenshotQueueItem['elementRect'];
+        viewportWidth?: number;
+        viewportHeight?: number;
+        devicePixelRatio?: number;
       };
       try {
-        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-        const targetTabId = tabs[0]?.id;
+        const activeTab = await queryBestActiveTab();
+        const targetTabId = activeTab?.id;
         if (!targetTabId) return { error: 'No active tab found' };
         const tab = await chrome.tabs.get(targetTabId);
         const windowId = tab.windowId;
@@ -1401,6 +1808,9 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
         if (clickX !== undefined) item.clickX = clickX;
         if (clickY !== undefined) item.clickY = clickY;
         if (elementRect !== undefined) item.elementRect = elementRect;
+        if (viewportWidth !== undefined) item.viewportWidth = viewportWidth;
+        if (viewportHeight !== undefined) item.viewportHeight = viewportHeight;
+        if (devicePixelRatio !== undefined) item.devicePixelRatio = devicePixelRatio;
         screenshotQueue.push(item);
         processQueue().catch(console.error);
         return { success: true };
@@ -1422,6 +1832,16 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       };
     }
 
+    case 'UPDATE_SCREENSHOT': {
+      const { stepIndex, dataUrl } = (message.payload || {}) as { stepIndex?: number; dataUrl?: string };
+      if (typeof stepIndex !== 'number' || !Number.isInteger(stepIndex) || stepIndex < 0 || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
+        return { success: false, error: 'Invalid screenshot update payload' };
+      }
+      sessionScreenshots[stepIndex] = dataUrl;
+      await chrome.storage.local.set({ sessionScreenshots });
+      return { success: true };
+    }
+
     case 'CLEAR_SCREENSHOTS': {
       sessionScreenshots = {};
       await chrome.storage.local.set({ sessionScreenshots });
@@ -1429,6 +1849,7 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
     }
 
     case 'GET_NETWORK_LOGS': {
+      await flushDeferredLogPersists(true, false);
       // Flush any pending requests before returning
       const allLogs = [
         ...networkLogs,
@@ -1438,6 +1859,7 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
     }
 
     case 'GET_CONSOLE_LOGS': {
+      await flushDeferredLogPersists(false, true);
       return { logs: consoleLogs, sessionId: currentSessionId || lastSessionId };
     }
 
@@ -1459,14 +1881,12 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
 
     case 'DOWNLOAD_REPORT': {
       const { reportData, filename } = message.payload as { reportData: unknown; filename: string };
-      const blob = new Blob([JSON.stringify(reportData, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
+      const url = encodeJsonAsDataUrl(reportData);
       await chrome.downloads.download({
         url,
         filename,
         saveAs: true,
       });
-      URL.revokeObjectURL(url);
       return { success: true };
     }
 
@@ -1518,22 +1938,59 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
     }
 
     case 'GENERATE_AI_CONTENT': {
-      const { steps, networkLogs, consoleLogs, screenshots, bugUrl, testData } = (message.payload || {}) as {
+      const {
+        steps,
+        networkLogs,
+        consoleLogs,
+        screenshots,
+        bugUrl,
+        testData,
+        providerOverride,
+        modelOverride,
+      } = (message.payload || {}) as {
         steps?: unknown[];
         networkLogs?: unknown[];
         consoleLogs?: unknown[];
         screenshots?: Array<{ stepIndex: number; dataUrl: string }>;
         bugUrl?: string;
         testData?: string;
+        providerOverride?: string;
+        modelOverride?: string;
       };
-      const userKeys = await chrome.storage.local.get(['userOpenAiKey', 'userClaudeKey']);
-      const openAiKey = (userKeys.userOpenAiKey as string)?.trim();
-      const claudeKey = (userKeys.userClaudeKey as string)?.trim();
 
-      // 1. Direct BYOK with OpenAI (Runs immediately from extension without backend delay/auth requirements)
-      if (openAiKey) {
+      const userConfig = await chrome.storage.local.get([
+        'userAiProvider',
+        'userOpenAiKey',
+        'userClaudeKey',
+        'userOpenAiModel',
+        'userClaudeModel',
+        'userCustomOpenAiModel',
+        'userCustomClaudeModel',
+      ]);
+
+      const openAiKey = (userConfig.userOpenAiKey as string)?.trim();
+      const claudeKey = (userConfig.userClaudeKey as string)?.trim();
+      const activeProvider = providerOverride || (userConfig.userAiProvider as string) || 'auto';
+
+      const openAiModel = modelOverride && activeProvider === 'openai'
+        ? modelOverride
+        : (userConfig.userOpenAiModel === 'custom' && userConfig.userCustomOpenAiModel
+          ? (userConfig.userCustomOpenAiModel as string).trim()
+          : ((userConfig.userOpenAiModel as string) || 'gpt-4o-mini'));
+
+      const claudeModel = modelOverride && activeProvider === 'claude'
+        ? modelOverride
+        : (userConfig.userClaudeModel === 'custom' && userConfig.userCustomClaudeModel
+          ? (userConfig.userCustomClaudeModel as string).trim()
+          : ((userConfig.userClaudeModel as string) || 'claude-3-5-haiku-20241022'));
+
+      // 1. Explicit OpenAI Selection
+      if (activeProvider === 'openai') {
+        if (!openAiKey) {
+          return { error: 'OpenAI API key is missing. Please configure your key in Model Settings.' };
+        }
         try {
-          const result = await generateDefectWithOpenAI(openAiKey, {
+          const result = await generateDefectWithOpenAI(openAiKey, openAiModel, {
             steps: (steps as any[]) || [],
             networkLogs: (networkLogs as any[]) || [],
             consoleLogs: (consoleLogs as any[]) || [],
@@ -1544,14 +2001,17 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
           return result;
         } catch (err: any) {
           console.warn('[BYOK OpenAI] Direct API call error:', err?.message);
-          return { error: `OpenAI BYOK Error: ${err.message}` };
+          return { error: `OpenAI (${openAiModel}) Error: ${err.message}` };
         }
       }
 
-      // 2. Direct BYOK with Claude
-      if (claudeKey) {
+      // 2. Explicit Claude Selection
+      if (activeProvider === 'claude') {
+        if (!claudeKey) {
+          return { error: 'Claude API key is missing. Please configure your key in Model Settings.' };
+        }
         try {
-          const result = await generateDefectWithClaude(claudeKey, {
+          const result = await generateDefectWithClaude(claudeKey, claudeModel, {
             steps: (steps as any[]) || [],
             networkLogs: (networkLogs as any[]) || [],
             consoleLogs: (consoleLogs as any[]) || [],
@@ -1562,11 +2022,46 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
           return result;
         } catch (err: any) {
           console.warn('[BYOK Claude] Direct API call error:', err?.message);
-          return { error: `Claude BYOK Error: ${err.message}` };
+          return { error: `Claude (${claudeModel}) Error: ${err.message}` };
         }
       }
 
-      // 3. Fallback: Call backend AI route when no personal BYOK key is configured
+      // 3. Auto mode: Use OpenAI if key configured, else Claude, else backend
+      if (openAiKey) {
+        try {
+          const result = await generateDefectWithOpenAI(openAiKey, openAiModel, {
+            steps: (steps as any[]) || [],
+            networkLogs: (networkLogs as any[]) || [],
+            consoleLogs: (consoleLogs as any[]) || [],
+            screenshots: screenshots || [],
+            bugUrl,
+            testData,
+          });
+          return result;
+        } catch (err: any) {
+          console.warn('[BYOK OpenAI] Direct API call error:', err?.message);
+          return { error: `OpenAI (${openAiModel}) Error: ${err.message}` };
+        }
+      }
+
+      if (claudeKey) {
+        try {
+          const result = await generateDefectWithClaude(claudeKey, claudeModel, {
+            steps: (steps as any[]) || [],
+            networkLogs: (networkLogs as any[]) || [],
+            consoleLogs: (consoleLogs as any[]) || [],
+            screenshots: screenshots || [],
+            bugUrl,
+            testData,
+          });
+          return result;
+        } catch (err: any) {
+          console.warn('[BYOK Claude] Direct API call error:', err?.message);
+          return { error: `Claude (${claudeModel}) Error: ${err.message}` };
+        }
+      }
+
+      // 4. Fallback: Call backend AI route when no personal BYOK key is configured
       const payload = {
         steps: steps || [],
         networkLogs: networkLogs || [],
@@ -1591,7 +2086,11 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
         const detail = (result.data as any)?.detail ?? (result.data as any)?.title ?? 'Unknown error';
         return { error: `AI generation failed (HTTP ${result.status}): ${detail}` };
       }
-      return result.data;
+      return {
+        ...result.data,
+        provider: 'Cloud Default',
+        model: 'gpt-4o-mini',
+      };
     }
 
     case 'API_REQUEST': {
@@ -1636,15 +2135,35 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       sessionScreenshots = rebuilt;
 
       // Persist state
-      chrome.storage.local.set({
+      await chrome.storage.local.set({
         sessionEvents,
         sessionScreenshots,
         stepCount
-      }).catch(() => {});
+      }).catch(() => { });
 
       // Notify UI
-      chrome.runtime.sendMessage({ type: 'STEP_COUNT_UPDATED', payload: { stepCount } }).catch(() => {});
+      chrome.runtime.sendMessage({ type: 'STEP_COUNT_UPDATED', payload: { stepCount } }).catch(() => { });
       return { success: true };
+    }
+
+    case 'START_ELEMENT_PICKER':
+    case 'STOP_ELEMENT_PICKER':
+    case 'TOGGLE_INSPECTOR_FREEZE':
+    case 'GET_INSPECTOR_STATE':
+    case 'SCAN_PAGE_ELEMENTS':
+    case 'VERIFY_ELEMENT_LOCATOR': {
+      return sendToActiveTab(message.type, message.payload);
+    }
+
+    case 'ELEMENT_PICKED': {
+      if (message.payload) {
+        await chrome.storage.local.set({ buglens_last_inspected: message.payload }).catch(() => { });
+      }
+      return { ok: true };
+    }
+
+    case 'INSPECTOR_STATE_CHANGED': {
+      return { ok: true };
     }
 
     case 'OPEN_SIDE_PANEL': {
@@ -1664,6 +2183,79 @@ async function handleMessage(message: Message, sender?: chrome.runtime.MessageSe
       } catch (err: any) {
         console.warn('[Background] OPEN_SIDE_PANEL error:', err?.message);
       }
+      return { success: true };
+    }
+
+    case 'PROMOTE_LOCAL_SESSION': {
+      const payload = message.payload as CreateSession;
+      const result = await apiCall<{ id: string; expires_at: string }>('/v1/sessions', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      if (!result.ok) {
+        if (result.status === 401 || result.status === 403) {
+          await clearTokens();
+          return {
+            error: 'Please sign in with Google before submitting to the cloud backend.',
+            status: result.status,
+            authExpired: true,
+          };
+        }
+        return { error: 'Failed to create cloud session for submission.', status: result.status };
+      }
+
+      const promotedId = result.data.id;
+      lastSessionId = promotedId;
+      if (currentSessionId && currentSessionId.startsWith('local-')) {
+        currentSessionId = promotedId;
+      } else if (!currentSessionId) {
+        await apiCall(`/v1/sessions/${promotedId}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: 'COMPLETED' }),
+        }).catch(() => { });
+      }
+
+      await chrome.storage.local.set({
+        lastSessionId: promotedId,
+        ...(currentSessionId ? { currentSessionId } : {}),
+      });
+      broadcastStateChange();
+      return { sessionId: promotedId };
+    }
+
+    case 'CLEAR_SESSION_DATA': {
+      if (networkPersistTimer !== null) {
+        clearTimeout(networkPersistTimer);
+        networkPersistTimer = null;
+      }
+      if (consolePersistTimer !== null) {
+        clearTimeout(consolePersistTimer);
+        consolePersistTimer = null;
+      }
+      await detachDebugger();
+      currentSessionId = null;
+      lastSessionId = null;
+      isPaused = false;
+      stepCount = 0;
+      sessionEvents = [];
+      sessionScreenshots = {};
+      pendingScreenshots = {};
+      screenshotQueue = [];
+      networkLogs = [];
+      consoleLogs = [];
+      pendingRequests.clear();
+      tabPageContext.clear();
+      await chrome.storage.local.remove([
+        'sessionEvents',
+        'currentSessionId',
+        'stepCount',
+        'lastSessionId',
+        'sessionScreenshots',
+        'networkLogs',
+        'consoleLogs',
+      ]);
+      await chrome.storage.local.set({ isPaused: false });
+      broadcastStateChange();
       return { success: true };
     }
 

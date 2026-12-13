@@ -1,8 +1,15 @@
-import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { config, isDev } from '../config.js';
+import { randomBytes } from 'crypto';
+import type { FastifyInstance } from 'fastify';
+import { config, isDev, isProd } from '../config.js';
 import { query } from '../db/pool.js';
-import { signAccessToken, initJwtKeys } from './jwt.js';
-import { issueRefreshToken, rotateRefreshToken, revokeAllTokens } from './refresh.js';
+import { signAccessToken, verifyAccessToken, initJwtKeys } from './jwt.js';
+import { issueRefreshToken, rotateRefreshToken, revokeAllTokens, revokeTokenSession } from './refresh.js';
+import {
+  isAllowedOAuthRedirect,
+  parseAllowedCorsOrigins,
+  signOAuthState,
+  verifyOAuthState,
+} from '../utils/security.js';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -28,10 +35,27 @@ export async function authRoutes(app: FastifyInstance) {
 
   // ─── Step 1: Redirect to Google ──────────────────────────────────────────
   app.get<{ Querystring: { redirect_uri?: string } }>('/google', async (request, reply) => {
-    const extensionRedirect = request.query.redirect_uri || '';
+    const extensionRedirect = request.query.redirect_uri?.trim() || '';
+    const allowedWebOrigins = parseAllowedCorsOrigins(config.CORS_ORIGIN);
 
-    // Store extension redirect URL in the state param (base64 encoded to be safe)
-    const state = extensionRedirect ? Buffer.from(extensionRedirect).toString('base64') : '';
+    if (extensionRedirect && !isAllowedOAuthRedirect(extensionRedirect, allowedWebOrigins, isProd)) {
+      return reply.status(400).send({
+        type: 'https://buglens.app/errors/invalid-redirect-uri',
+        title: 'Invalid redirect_uri',
+        status: 400,
+      });
+    }
+
+    const nonce = randomBytes(24).toString('base64url');
+    const state = signOAuthState(extensionRedirect, nonce, config.SESSION_SECRET);
+
+    reply.setCookie('oauth_state', nonce, {
+      httpOnly: true,
+      secure: !isDev,
+      sameSite: 'lax',
+      path: '/auth/google',
+      maxAge: 10 * 60,
+    });
 
     const params = new URLSearchParams({
       client_id: config.GOOGLE_CLIENT_ID,
@@ -40,7 +64,7 @@ export async function authRoutes(app: FastifyInstance) {
       scope: 'openid email profile',
       access_type: 'offline',
       prompt: 'select_account',
-      state: state,
+      state,
     });
     reply.redirect(`${GOOGLE_AUTH_URL}?${params.toString()}`);
   });
@@ -50,6 +74,14 @@ export async function authRoutes(app: FastifyInstance) {
     '/google/callback',
     async (request, reply) => {
       const { code, error, state } = request.query;
+      const stateCookie = request.cookies['oauth_state'];
+
+      reply.clearCookie('oauth_state', {
+        httpOnly: true,
+        secure: !isDev,
+        sameSite: 'lax',
+        path: '/auth/google',
+      });
 
       if (error || !code) {
         return reply.status(400).send({
@@ -57,6 +89,15 @@ export async function authRoutes(app: FastifyInstance) {
           title: 'OAuth Error',
           status: 400,
           detail: error ?? 'No authorization code received',
+        });
+      }
+
+      const verifiedState = state ? verifyOAuthState(state, config.SESSION_SECRET) : null;
+      if (!verifiedState || !stateCookie || stateCookie !== verifiedState.n) {
+        return reply.status(400).send({
+          type: 'https://buglens.app/errors/invalid-oauth-state',
+          title: 'Invalid or expired OAuth state',
+          status: 400,
         });
       }
 
@@ -117,22 +158,14 @@ export async function authRoutes(app: FastifyInstance) {
         maxAge: 30 * 24 * 60 * 60, // 30 days in seconds
       });
 
-      // If state exists, it's a redirect target (extension or web)
-      if (state) {
-        try {
-          const redirectUrl = Buffer.from(state, 'base64').toString('ascii');
-          // Allow redirects to our known frontend origins
-          const isExtension = redirectUrl.startsWith('chrome-extension://') || redirectUrl.includes('.chromiumapp.org');
-          const isWebDashboard = redirectUrl.startsWith('http://localhost:3000');
-
-          if (isExtension || isWebDashboard) {
-            // Append token as hash or query param. Hash is safer for tokens but query is easier for current FE logic.
-            const separator = redirectUrl.includes('?') ? '&' : '?';
-            return reply.redirect(`${redirectUrl}${separator}access_token=${accessToken}&refresh_token=${refreshToken}`);
-          }
-        } catch (e) {
-          request.log.warn('Invalid state parameter in OAuth callback');
-        }
+      // If verifiedState contains an allowed redirect target (extension or web), redirect cleanly
+      const redirectUrl = verifiedState.r;
+      const allowedWebOrigins = parseAllowedCorsOrigins(config.CORS_ORIGIN);
+      if (redirectUrl && isAllowedOAuthRedirect(redirectUrl, allowedWebOrigins, isProd)) {
+        const target = new URL(redirectUrl);
+        target.searchParams.set('access_token', accessToken);
+        target.searchParams.set('refresh_token', refreshToken);
+        return reply.redirect(target.toString());
       }
 
       // Web dashboard flow (returns JSON to popup window to be posted via postMessage, or just JSON)
@@ -200,12 +233,18 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   // ─── Logout ──────────────────────────────────────────────────────────────
-  app.post('/logout', async (request, reply) => {
-    const refreshToken = request.cookies['refresh_token'];
+  app.post<{ Body?: { refreshToken?: string } }>('/logout', async (request, reply) => {
+    const refreshToken = request.body?.refreshToken || request.cookies['refresh_token'];
     if (refreshToken) {
-      const result = await rotateRefreshToken(refreshToken);
-      if (result) {
-        await revokeAllTokens(result.userId);
+      await revokeTokenSession(refreshToken);
+    }
+    const authHeader = request.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      try {
+        const payload = await verifyAccessToken(authHeader.slice(7));
+        await revokeAllTokens(payload.sub);
+      } catch {
+        // Expired or invalid access tokens do not prevent logout completion
       }
     }
     reply.clearCookie('refresh_token', COOKIE_OPTS);

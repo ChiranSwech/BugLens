@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BugLens Local Feature Test Bench</title>
+  <style>
+    * { box-sizing: border-box; font-family: Inter, system-ui, sans-serif; }
+    body { margin: 0; padding: 28px; background: #0f1117; color: #f1f5f9; max-width: 980px; margin-inline: auto; }
+    h1 { font-size: 22px; margin-bottom: 6px; color: #c4b5fd; }
+    p.sub { color: #94a3b8; font-size: 13px; margin-bottom: 22px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .card { background: #181b26; border: 1px solid #2d3245; border-radius: 10px; padding: 16px; }
+    .card h2 { font-size: 14px; margin: 0 0 12px; color: #93c5fd; text-transform: uppercase; letter-spacing: 0.04em; }
+    label { display: block; font-size: 12px; color: #cbd5e1; margin: 10px 0 4px; }
+    input, select { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 13px; }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+    .row label { display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; }
+    .row input[type="checkbox"], .row input[type="radio"] { width: auto; }
+    button { background: #7c4dff; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button:hover { background: #6d3ef2; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #334155; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid #2d3245; }
+    iframe { width: 100%; height: 135px; border: 1px solid #334155; border-radius: 8px; background: #0f172a; }
+    #toast-banner {
+      position: fixed; bottom: 24px; left: 24px; background: #1e293b; border: 1px solid #38bdf8;
+      color: #e0f2fe; padding: 10px 16px; border-radius: 8px; display: none; z-index: 9999;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.45); font-size: 13px;
+    }
+    .hover-menu-wrap { position: relative; display: inline-block; }
+    .hover-menu {
+      display: none; position: absolute; top: 100%; left: 0; margin-top: 6px;
+      background: #1e293b; border: 1px solid #475569; border-radius: 8px; padding: 8px; min-width: 190px; z-index: 100;
+    }
+    .hover-menu-wrap:hover .hover-menu { display: block; }
+    pre.out { background: #090d16; padding: 10px; border-radius: 6px; font-size: 12px; color: #a7f3d0; min-height: 44px; overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <h1>BugLens Smart Inspector &amp; Bug Repro Test Bench</h1>
+  <p class="sub">Exercise every locator strategy, Freeze (<code>Alt+Shift+F</code>), Find All, and Bug Repro / cURL / HAR / ZIP export on one page.</p>
+
+  <div class="grid">
+    <!-- 1. Standard Form Controls -->
+    <section class="card">
+      <h2>1. Form Controls &amp; Masked PII</h2>
+      <label for="email-input">Email</label>
+      <input id="email-input" type="email" placeholder="qa@example.com" data-testid="email-field" />
+
+      <label for="password-input">Password (Masked in Repro)</label>
+      <input id="password-input" type="password" placeholder="Enter password" />
+
+      <label for="country-select">Country</label>
+      <select id="country-select">
+        <option value="IN">India</option>
+        <option value="US">United States</option>
+        <option value="DE">Germany</option>
+      </select>
+
+      <div class="row">
+        <label><input type="checkbox" id="remember-chk" /> Remember me</label>
+        <label><input type="radio" name="plan" value="free" checked /> Free</label>
+        <label><input type="radio" name="plan" value="pro" /> Pro</label>
+      </div>
+
+      <div class="row">
+        <button type="button" id="ember12345" data-testid="login-submit" onclick="setStatus('Signed in as ' + (document.getElementById('email-input').value || 'guest'))">Sign in</button>
+        <a href="#forgot" onclick="event.preventDefault(); setStatus('Forgot password clicked')">Forgot password?</a>
+      </div>
+    </section>
+
+    <!-- 2. Freeze Mode & API/Console Error Simulation -->
+    <section class="card">
+      <h2>2. Freeze (Alt+Shift+F) &amp; Bug Failures</h2>
+      <p style="font-size:12px;color:#94a3b8;margin-bottom:10px;">
+        Click <strong>Show Vanishing Toast</strong> or hover <strong>Actions Menu</strong>, then press <kbd>Alt+Shift+F</kbd> while hovering it to freeze &amp; capture its locator.
+      </p>
+      <div class="row">
+        <button type="button" class="secondary" onclick="showVanishingToast()">Show Vanishing Toast (3s)</button>
+        <div class="hover-menu-wrap">
+          <button type="button" class="secondary">Hover Actions Menu ▾</button>
+          <div class="hover-menu">
+            <button type="button" style="width:100%;margin-bottom:6px" data-testid="menu-export-item" onclick="setStatus('Menu Export clicked')">Export Snapshot</button>
+            <button type="button" style="width:100%" class="danger" onclick="setStatus('Menu Delete clicked')">Delete Item</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:14px;">
+        <button type="button" class="danger" data-testid="checkout-fail-btn" onclick="triggerFailure()">Trigger 500 API + Console Error</button>
+      </div>
+      <pre id="status-out" class="out">Ready.</pre>
+    </section>
+
+    <!-- 3. Repeated Table Rows (Row Anchors) -->
+    <section class="card">
+      <h2>3. Repeated Table Rows (Row Anchor)</h2>
+      <table aria-label="Recent orders">
+        <thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>
+          <tr><td>#1041</td><td>Aarav</td><td>Shipped</td><td><button type="button" onclick="setStatus('Viewed #1041')">View</button></td></tr>
+          <tr><td>#1042</td><td>Diya</td><td>Pending</td><td><button type="button" onclick="setStatus('Viewed #1042')">View</button></td></tr>
+          <tr><td>#1043</td><td>Rohan</td><td>Failed</td><td><button type="button" onclick="setStatus('Viewed #1043')">View</button></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <!-- 4. Shadow DOM & Same-Origin Iframe -->
+    <section class="card">
+      <h2>4. Shadow DOM &amp; Iframe</h2>
+      <div id="shadow-host" style="margin-bottom:12px;"></div>
+      <iframe id="pay-frame" title="Payment Frame" src="/iframe-pay.html"></iframe>
+    </section>
+  </div>
+
+  <div id="toast-banner" role="status">⚡ Transient Toast: Saved successfully!</div>
+
+  <script>
+    function setStatus(msg) {
+      document.getElementById('status-out').textContent = msg;
+    }
+
+    function showVanishingToast() {
+      const t = document.getElementById('toast-banner');
+      t.style.display = 'block';
+      setTimeout(() => { t.style.display = 'none'; }, 3000);
+    }
+
+    async function triggerFailure() {
+      console.error('BugLens Test Error: Checkout validation failed on item SKU-99');
+      try {
+        const res = await fetch('/api/checkout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer demo-secret-jwt-token-12345',
+            'X-Api-Key': 'secret-api-key-value'
+          },
+          body: JSON.stringify({ orderId: '#1042', amount: 499 })
+        });
+        const body = await res.text();
+        setStatus('HTTP ' + res.status + ': ' + body);
+      } catch (e) {
+        setStatus('Network error: ' + e.message);
+      }
+    }
+
+    // Attach open Shadow DOM component
+    class ShadowCard extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: 'open' });
+        root.innerHTML = `
+          <style>
+            .box { border: 1px dashed #6366f1; padding: 10px; border-radius: 6px; background: #111827; }
+            label { display: block; font-size: 12px; color: #a5b4fc; margin-bottom: 4px; }
+            input { width: 100%; padding: 6px 8px; border-radius: 4px; border: 1px solid #334155; background: #0f172a; color: #fff; margin-bottom: 8px; }
+            button { background: #10b981; color: #052e16; border: none; border-radius: 5px; padding: 6px 10px; font-weight: 700; cursor: pointer; }
+          </style>
+          <div class="box">
+            <label for="shadow-coupon">Shadow DOM Coupon</label>
+            <input id="shadow-coupon" placeholder="SAVE20" />
+            <button type="button" data-testid="apply-coupon">Apply Coupon</button>
+          </div>
+        `;
+        root.querySelector('button').addEventListener('click', () => {
+          setStatus('Shadow coupon applied: ' + root.getElementById('shadow-coupon').value);
+        });
+      }
+    }
+    customElements.define('buglens-shadow-card', ShadowCard);
+    document.getElementById('shadow-host').appendChild(document.createElement('buglens-shadow-card'));
+  </script>
+</body>
+</html>

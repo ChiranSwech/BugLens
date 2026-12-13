@@ -20,6 +20,16 @@
  */
 
 import type { StepActionType } from '@buglens/shared';
+import {
+  buildCssSelector,
+  buildXPath,
+  inspectDomElement,
+  isOwnBugLensElement,
+  scanPageElements,
+  verifyLocatorInDocument,
+  type VerifyLocatorQuery,
+} from '../shared/locatorEngine';
+import { formatLocatorExpr, type InspectedElement } from '../shared/testCodeGen';
 
 // ─── PII masking ──────────────────────────────────────────────────────────────
 
@@ -84,16 +94,7 @@ function getSemanticLabel(el: HTMLElement): string {
 }
 
 function getCssSelector(el: HTMLElement): string {
-  const parts: string[] = [];
-  let current: HTMLElement | null = el;
-  while (current && current !== document.body) {
-    const id = current.id ? `#${current.id}` : '';
-    const tag = current.tagName.toLowerCase();
-    parts.unshift(id || tag);
-    if (id) break;
-    current = current.parentElement;
-  }
-  return parts.join(' > ').slice(0, 500);
+  return buildCssSelector(el);
 }
 
 // ─── Page context helpers ─────────────────────────────────────────────────────
@@ -126,21 +127,27 @@ const PRE_CLICK_WINDOW_MS = 2000;
 const MIN_SCROLL_DELTA_PX = 80;
 
 interface PendingHover {
-  event: Record<string, unknown>;
-  cssSelector: string;
+  target: HTMLElement;
   timestamp: number;
 }
 
 interface PendingScroll {
-  event: Record<string, unknown>;
+  scrollX: number;
   scrollY: number;
   timestamp: number;
-  baseScrollY: number; // scrollY at session start / last emitted scroll
+}
+
+interface CachedInputDescriptor {
+  elementLabel: string;
+  cssSelector: string;
+  xPath: string;
+  elementMeta?: Record<string, unknown>;
 }
 
 let pendingHover: PendingHover | null = null;
 let pendingScroll: PendingScroll | null = null;
 let lastEmittedScrollY = 0;
+let inputDescriptorCache = new WeakMap<HTMLElement, CachedInputDescriptor>();
 
 // ─── Event capture ────────────────────────────────────────────────────────────
 
@@ -158,21 +165,44 @@ function buildEventObject(
   extraData?: Record<string, unknown>
 ): Record<string, unknown> {
   const elementLabel = getSemanticLabel(el);
-  const cssSelector = getCssSelector(el);
+  const cssSelector = buildCssSelector(el);
+  const xPath = buildXPath(el);
   const valueMasked = maskValue(el);
   const { pageUrl, pageTitle } = getPageContext();
+
+  let elementMeta: Record<string, unknown> | undefined;
+  if (el !== document.documentElement && el !== document.body) {
+    try {
+      const inspected = inspectDomElement(el, document, 'rec');
+      elementMeta = {
+        role: inspected.role,
+        name: inspected.name,
+        testId: inspected.testId,
+        labelText: inspected.labelText,
+        placeholder: inspected.placeholder,
+        tagName: inspected.tagName,
+        inputType: inspected.inputType,
+        frameChain: inspected.frameChain,
+        locators: inspected.locators.slice(0, 3),
+      };
+    } catch {
+      /* keep recording resilient */
+    }
+  }
 
   return {
     eventId: crypto.randomUUID(),
     actionType,
     elementLabel,
     cssSelector,
+    xPath,
     valueMasked,
     timestamp: new Date().toISOString(),
     pageUrl,
     pageTitle,
     viewportWidth: window.innerWidth,
     viewportHeight: window.innerHeight,
+    ...(elementMeta ? { elementMeta } : {}),
     ...extraData,
   };
 }
@@ -201,6 +231,9 @@ function pushEvent(event: Record<string, unknown>, requestScreenshot = false) {
         clickX: event['clickX'],
         clickY: event['clickY'],
         elementRect: event['elementRect'],
+        viewportWidth: event['viewportWidth'],
+        viewportHeight: event['viewportHeight'],
+        devicePixelRatio: window.devicePixelRatio || 1,
       },
     }).catch(() => {});
   }
@@ -220,6 +253,8 @@ function captureClickEvent(el: HTMLElement, mouseEvent: MouseEvent) {
     height: rect.height,
     scrollX: window.scrollX,
     scrollY: window.scrollY,
+    viewportX: rect.left,
+    viewportY: rect.top,
   };
 
   const clickEvent = buildEventObject('CLICK', el, {
@@ -230,13 +265,15 @@ function captureClickEvent(el: HTMLElement, mouseEvent: MouseEvent) {
 
   const now = Date.now();
 
-  // Flush pending hover as pre-click context (only if on a different element)
+  // Flush pending hover as pre-click context (materialized lazily only when clicked)
   if (
     pendingHover &&
     now - pendingHover.timestamp < PRE_CLICK_WINDOW_MS &&
-    pendingHover.cssSelector !== getCssSelector(el)
+    pendingHover.target !== el &&
+    pendingHover.target.isConnected &&
+    isElementVisible(pendingHover.target)
   ) {
-    pushEvent(pendingHover.event, false);
+    pushEvent(buildEventObject('HOVER', pendingHover.target), false);
   }
   pendingHover = null;
 
@@ -246,7 +283,13 @@ function captureClickEvent(el: HTMLElement, mouseEvent: MouseEvent) {
     now - pendingScroll.timestamp < PRE_CLICK_WINDOW_MS &&
     Math.abs(pendingScroll.scrollY - lastEmittedScrollY) >= MIN_SCROLL_DELTA_PX
   ) {
-    pushEvent(pendingScroll.event, false);
+    pushEvent(
+      buildEventObject('SCROLL', document.documentElement, {
+        scrollX: pendingScroll.scrollX,
+        scrollY: pendingScroll.scrollY,
+      }),
+      false
+    );
     lastEmittedScrollY = pendingScroll.scrollY;
   }
   pendingScroll = null;
@@ -260,10 +303,41 @@ function captureClickEvent(el: HTMLElement, mouseEvent: MouseEvent) {
 
 function captureInputEvent(el: HTMLElement) {
   if (!isRecording || isPaused) return;
-  if (!isElementVisible(el)) return;
+  if (!el.isConnected) return;
 
-  const event = buildEventObject('INPUT', el);
-  pushEvent(event, false);
+  let cached = inputDescriptorCache.get(el);
+  if (!cached) {
+    if (!isElementVisible(el)) return;
+    const built = buildEventObject('INPUT', el);
+    cached = {
+      elementLabel: built['elementLabel'] as string,
+      cssSelector: built['cssSelector'] as string,
+      xPath: built['xPath'] as string,
+      ...(built['elementMeta'] ? { elementMeta: built['elementMeta'] as Record<string, unknown> } : {}),
+    };
+    inputDescriptorCache.set(el, cached);
+    pushEvent(built, false);
+    return;
+  }
+
+  const { pageUrl, pageTitle } = getPageContext();
+  pushEvent(
+    {
+      eventId: crypto.randomUUID(),
+      actionType: 'INPUT',
+      elementLabel: cached.elementLabel,
+      cssSelector: cached.cssSelector,
+      xPath: cached.xPath,
+      valueMasked: maskValue(el),
+      timestamp: new Date().toISOString(),
+      pageUrl,
+      pageTitle,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      ...(cached.elementMeta ? { elementMeta: cached.elementMeta } : {}),
+    },
+    false
+  );
 }
 
 function captureNavigateEvent(fromUrl: string, toUrl: string) {
@@ -314,7 +388,7 @@ function checkUrlChange() {
 let urlPollTimer: ReturnType<typeof setInterval> | null = null;
 
 function startUrlPolling() {
-  urlPollTimer = setInterval(checkUrlChange, 500);
+  urlPollTimer = setInterval(checkUrlChange, 1000);
 }
 
 function stopUrlPolling() {
@@ -327,9 +401,11 @@ function stopUrlPolling() {
 // ─── DOM event listeners ──────────────────────────────────────────────────────
 
 function isInsideWidget(e: Event): boolean {
-  if (!recorderHost) return false;
   const path = e.composedPath ? e.composedPath() : [];
-  return path.includes(recorderHost);
+  if (recorderHost && path.includes(recorderHost)) return true;
+  if (inspectorHost && path.includes(inspectorHost)) return true;
+  if (e.target instanceof Element && isOwnBugLensElement(e.target)) return true;
+  return false;
 }
 
 function onClick(e: MouseEvent) {
@@ -352,19 +428,34 @@ function onInput(e: Event) {
   }
 }
 
+function onInputCommit(e: Event) {
+  if (isInsideWidget(e)) return;
+  if (!isRecording || isPaused) return;
+  if (e.target instanceof HTMLElement) {
+    captureInputEvent(e.target);
+  }
+  flushEvents();
+}
+
+function onFormSubmit() {
+  if (!isRecording || isPaused) return;
+  flushEvents();
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    flushEvents();
+  }
+}
+
 function onHover(e: MouseEvent) {
   if (isInsideWidget(e)) return;
   if (!isRecording || isPaused) return;
   if (e.target instanceof HTMLElement) {
     const interactive = e.target.closest('button, a, input, select, textarea, [role="button"]');
     if (!interactive) return;
-    const target = interactive as HTMLElement;
-    if (!isElementVisible(target)) return;
-
-    // Buffer the hover — only emit as pre-click context later
     pendingHover = {
-      event: buildEventObject('HOVER', target),
-      cssSelector: getCssSelector(target),
+      target: interactive as HTMLElement,
       timestamp: Date.now(),
     };
   }
@@ -375,17 +466,10 @@ const throttledHover = throttle((e: Event) => onHover(e as MouseEvent), 500);
 function onScroll() {
   if (!isRecording || isPaused) return;
 
-  const scrollY = window.scrollY;
-
-  // Buffer the scroll — only emit as pre-click context if delta is meaningful
   pendingScroll = {
-    event: buildEventObject('SCROLL', document.documentElement, {
-      scrollX: window.scrollX,
-      scrollY,
-    }),
-    scrollY,
+    scrollX: window.scrollX,
+    scrollY: window.scrollY,
     timestamp: Date.now(),
-    baseScrollY: lastEmittedScrollY,
   };
 }
 
@@ -1057,7 +1141,12 @@ async function handleFinishClick(btn?: HTMLElement) {
 
 function startRecording(sid: string, initialSteps = 0, initialPaused = false) {
   if (isRecording) {
-    currentStepCount = initialSteps;
+    if (sessionId === sid) {
+      currentStepCount = Math.max(currentStepCount, initialSteps);
+    } else {
+      sessionId = sid;
+      currentStepCount = initialSteps;
+    }
     isPaused = initialPaused;
     updateRecordingWidget(currentStepCount, isPaused);
     return;
@@ -1074,9 +1163,13 @@ function startRecording(sid: string, initialSteps = 0, initialPaused = false) {
 
   document.addEventListener('click', onClick, true);
   document.addEventListener('input', onInput, true);
+  document.addEventListener('change', onInputCommit, true);
+  document.addEventListener('submit', onFormSubmit, true);
   document.addEventListener('mouseover', throttledHover, true);
   document.addEventListener('scroll', throttledScroll, { passive: true });
+  document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('popstate', onNavigation);
+  window.addEventListener('pagehide', flushEvents);
   window.addEventListener('beforeunload', flushEvents);
   startFlushInterval();
   startUrlPolling();
@@ -1088,17 +1181,22 @@ function stopRecording() {
   isRecording = false;
   isPaused = false;
   sessionId = null;
-  currentStepCount = 0;
+  lastEmittedScrollY = 0;
   pendingHover = null;
   pendingScroll = null;
+  inputDescriptorCache = new WeakMap<HTMLElement, CachedInputDescriptor>();
   flushEvents();
   stopFlushInterval();
   stopUrlPolling();
   document.removeEventListener('click', onClick, true);
   document.removeEventListener('input', onInput, true);
+  document.removeEventListener('change', onInputCommit, true);
+  document.removeEventListener('submit', onFormSubmit, true);
   document.removeEventListener('mouseover', throttledHover, true);
   document.removeEventListener('scroll', throttledScroll);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('popstate', onNavigation);
+  window.removeEventListener('pagehide', flushEvents);
   window.removeEventListener('beforeunload', flushEvents);
   removeRecordingWidget();
 }
@@ -1107,7 +1205,7 @@ chrome.runtime.onMessage.addListener((message: { type: string; payload?: unknown
   switch (message.type) {
     case 'START_RECORDING': {
       const { sid } = message.payload as { sid: string };
-      startRecording(sid, 0, false);
+      startRecording(sid, isRecording && sessionId === sid ? currentStepCount : 0, false);
       break;
     }
     case 'STOP_RECORDING': {
@@ -1185,8 +1283,572 @@ chrome.runtime.onMessage.addListener((message: { type: string; payload?: unknown
       sendResponse(snapshot);
       return;
     }
+
+    case 'START_ELEMENT_PICKER': {
+      startElementPicker(false);
+      sendResponse({ inspecting: true, frozen: false });
+      return;
+    }
+
+    case 'STOP_ELEMENT_PICKER': {
+      stopElementPicker();
+      sendResponse({ inspecting: false, frozen: false });
+      return;
+    }
+
+    case 'TOGGLE_INSPECTOR_FREEZE': {
+      const state = toggleInspectorFreeze();
+      sendResponse(state);
+      return;
+    }
+
+    case 'GET_INSPECTOR_STATE': {
+      sendResponse({ inspecting: isInspecting, frozen: isInspectorFrozen });
+      return;
+    }
+
+    case 'SCAN_PAGE_ELEMENTS': {
+      const elements = scanPageElements(document);
+      sendResponse({
+        elements,
+        url: window.location.href,
+        title: document.title,
+      });
+      return;
+    }
+
+    case 'VERIFY_ELEMENT_LOCATOR': {
+      const query = message.payload as VerifyLocatorQuery;
+      const result = verifyLocatorInDocument(document, query);
+      if (result.elements.length > 0) {
+        flashVerifiedElements(result.elements);
+      }
+      sendResponse({
+        matchCount: result.matchCount,
+        visibleCount: result.visibleCount,
+        error: result.error,
+      });
+      return;
+    }
   }
 });
+
+// ─── Smart Element Inspector & Freeze Mode (Alt+Shift+F) ──────────────────────
+
+let isInspecting = false;
+let isInspectorFrozen = false;
+let inspectorHost: HTMLElement | null = null;
+let inspectorShadow: ShadowRoot | null = null;
+let hoveredTarget: Element | null = null;
+let lastMouseClientX = 0;
+let lastMouseClientY = 0;
+let attachedIframeDocs: Document[] = [];
+let hoverRafId: number | null = null;
+let hoverTooltipTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getBoundingRectInTopViewport(el: Element): DOMRect {
+  const rect = el.getBoundingClientRect();
+  let left = rect.left;
+  let top = rect.top;
+  let doc = el.ownerDocument;
+  while (doc && doc !== document) {
+    const frameEl = doc.defaultView?.frameElement;
+    if (!frameEl) break;
+    const fRect = frameEl.getBoundingClientRect();
+    left += fRect.left;
+    top += fRect.top;
+    doc = frameEl.ownerDocument;
+  }
+  return new DOMRect(left, top, rect.width, rect.height);
+}
+
+function deepElementFromPoint(clientX: number, clientY: number): Element | null {
+  let doc: Document = document;
+  let x = clientX;
+  let y = clientY;
+  let candidate: Element | null = doc.elementFromPoint(x, y);
+
+  for (let depth = 0; depth < 8 && candidate; depth++) {
+    if (isOwnBugLensElement(candidate)) return null;
+    if (candidate.shadowRoot) {
+      const shadowHit = candidate.shadowRoot.elementFromPoint(x, y);
+      if (shadowHit && shadowHit !== candidate) {
+        candidate = shadowHit;
+        continue;
+      }
+    }
+    if (candidate.tagName === 'IFRAME') {
+      try {
+        const frameDoc = (candidate as HTMLIFrameElement).contentDocument;
+        if (frameDoc) {
+          const rect = candidate.getBoundingClientRect();
+          x -= rect.left;
+          y -= rect.top;
+          doc = frameDoc;
+          candidate = doc.elementFromPoint(x, y);
+          continue;
+        }
+      } catch {
+        break;
+      }
+    }
+    break;
+  }
+
+  if (candidate && isOwnBugLensElement(candidate)) return null;
+  return candidate;
+}
+
+function ensureInspectorOverlay(): ShadowRoot {
+  if (inspectorShadow && inspectorHost?.isConnected) return inspectorShadow;
+  if (inspectorHost) inspectorHost.remove();
+
+  inspectorHost = document.createElement('div');
+  inspectorHost.id = '__buglens_inspector_host__';
+  inspectorHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+  inspectorShadow = inspectorHost.attachShadow({ mode: 'open' });
+  inspectorShadow.innerHTML = `
+    <style>
+      .bl-insp-box {
+        position: fixed;
+        pointer-events: none;
+        border: 2px solid #7c4dff;
+        background: rgba(124, 77, 255, 0.14);
+        border-radius: 4px;
+        box-sizing: border-box;
+        transition: all 0.06s ease-out;
+        display: none;
+      }
+      .bl-insp-box.frozen {
+        border-color: #38bdf8;
+        background: rgba(56, 189, 248, 0.16);
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+      }
+      .bl-insp-tip {
+        position: fixed;
+        pointer-events: none;
+        max-width: 360px;
+        background: #111118;
+        color: #f4f3ff;
+        border: 1px solid #35354a;
+        border-radius: 8px;
+        padding: 7px 10px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
+        font-size: 11px;
+        line-height: 1.4;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+        display: none;
+      }
+      .bl-tip-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-bottom: 3px;
+        font-weight: 700;
+      }
+      .bl-chip {
+        font-size: 9px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        padding: 1px 6px;
+        border-radius: 999px;
+        font-weight: 700;
+      }
+      .bl-chip.unique { background: rgba(16,185,129,0.2); color: #34d399; }
+      .bl-chip.context { background: rgba(245,158,11,0.2); color: #fbbf24; }
+      .bl-chip.fragile, .bl-chip.guessed { background: rgba(239,68,68,0.2); color: #f87171; }
+      .bl-tip-loc {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10.5px;
+        color: #c4b5fd;
+        word-break: break-all;
+      }
+      .bl-insp-hud {
+        position: fixed;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        pointer-events: auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        background: rgba(17, 17, 24, 0.96);
+        color: #f4f3ff;
+        border: 1px solid rgba(124, 77, 255, 0.5);
+        border-radius: 999px;
+        padding: 6px 12px;
+        font-family: -apple-system, BlinkMacSystemFont, 'Inter', sans-serif;
+        font-size: 11.5px;
+        font-weight: 600;
+        box-shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+      }
+      .bl-insp-hud.frozen {
+        border-color: rgba(56, 189, 248, 0.75);
+      }
+      .bl-hud-btn {
+        background: #252536;
+        color: #e9e7ff;
+        border: 1px solid #3c3c55;
+        border-radius: 999px;
+        padding: 3px 9px;
+        font-size: 11px;
+        font-weight: 600;
+        cursor: pointer;
+        font-family: inherit;
+      }
+      .bl-hud-btn:hover { background: #34344d; }
+      .bl-hud-btn.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #7dd3fc; }
+    </style>
+    <div class="bl-insp-box" id="bl-insp-box"></div>
+    <div class="bl-insp-tip" id="bl-insp-tip"></div>
+    <div class="bl-insp-hud" id="bl-insp-hud">
+      <span id="bl-hud-label">🎯 Smart Inspector · Click an element</span>
+      <button type="button" class="bl-hud-btn" id="bl-hud-freeze" title="Freeze transient menus/toasts (Alt+Shift+F)">❄️ Freeze (Alt+Shift+F)</button>
+      <button type="button" class="bl-hud-btn" id="bl-hud-close" title="Exit inspector (Esc)">✕ Close</button>
+    </div>
+  `;
+  (document.documentElement || document.body).appendChild(inspectorHost);
+
+  inspectorShadow.getElementById('bl-hud-freeze')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleInspectorFreeze();
+  });
+  inspectorShadow.getElementById('bl-hud-close')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stopElementPicker();
+  });
+
+  return inspectorShadow;
+}
+
+function renderInspectorTooltipForTarget(target: Element, rect: DOMRect, tip: HTMLElement) {
+  const inspected = inspectDomElement(target, document, 'hover');
+  const best = inspected.locators[0];
+  const expr = formatLocatorExpr(inspected, 'playwright', 'ts');
+  const conf = best?.confidence || 'guessed';
+  const matchTxt = `${inspected.matchCount} ${inspected.matchCount === 1 ? 'match' : 'matches'}`;
+
+  tip.innerHTML = '';
+  const topRow = document.createElement('div');
+  topRow.className = 'bl-tip-top';
+  const tagSpan = document.createElement('span');
+  tagSpan.textContent = `${inspected.tagName}${inspected.role ? `[role=${inspected.role}]` : ''} · ${inspected.name}`;
+  const chip = document.createElement('span');
+  chip.className = `bl-chip ${conf}`;
+  chip.textContent = `${conf} · ${matchTxt}`;
+  topRow.appendChild(tagSpan);
+  topRow.appendChild(chip);
+
+  const locDiv = document.createElement('div');
+  locDiv.className = 'bl-tip-loc';
+  locDiv.textContent = expr;
+
+  tip.appendChild(topRow);
+  tip.appendChild(locDiv);
+  tip.style.display = 'block';
+
+  const tipLeft = Math.max(8, Math.min(rect.left, window.innerWidth - 372));
+  const tipTop = rect.top > 76 ? rect.top - 64 : Math.min(window.innerHeight - 68, rect.bottom + 8);
+  tip.style.left = `${tipLeft}px`;
+  tip.style.top = `${tipTop}px`;
+}
+
+function updateInspectorHoverVisual(target: Element | null, immediateTooltip = false) {
+  if (!isInspecting) return;
+  const shadow = ensureInspectorOverlay();
+  const box = shadow.getElementById('bl-insp-box') as HTMLElement | null;
+  const tip = shadow.getElementById('bl-insp-tip') as HTMLElement | null;
+  const hud = shadow.getElementById('bl-insp-hud') as HTMLElement | null;
+  const hudLabel = shadow.getElementById('bl-hud-label');
+  const freezeBtn = shadow.getElementById('bl-hud-freeze');
+  if (!box || !tip || !hud) return;
+
+  hud.classList.toggle('frozen', isInspectorFrozen);
+  freezeBtn?.classList.toggle('active', isInspectorFrozen);
+  if (freezeBtn) freezeBtn.textContent = isInspectorFrozen ? '▶ Resume (Alt+Shift+F)' : '❄️ Freeze (Alt+Shift+F)';
+  if (hudLabel) {
+    hudLabel.textContent = isInspectorFrozen
+      ? '❄️ Frozen — Hover locked · Click or check BugLens Inspect tab'
+      : '🎯 Smart Inspector · Click an element';
+  }
+
+  if (hoverTooltipTimer) {
+    clearTimeout(hoverTooltipTimer);
+    hoverTooltipTimer = null;
+  }
+
+  if (!target || !target.isConnected) {
+    box.style.display = 'none';
+    tip.style.display = 'none';
+    return;
+  }
+
+  const rect = getBoundingRectInTopViewport(target);
+  box.style.display = 'block';
+  box.classList.toggle('frozen', isInspectorFrozen);
+  box.style.left = `${rect.left}px`;
+  box.style.top = `${rect.top}px`;
+  box.style.width = `${rect.width}px`;
+  box.style.height = `${rect.height}px`;
+
+  if (immediateTooltip) {
+    renderInspectorTooltipForTarget(target, rect, tip);
+  } else {
+    hoverTooltipTimer = setTimeout(() => {
+      hoverTooltipTimer = null;
+      if (isInspecting && hoveredTarget === target && target.isConnected) {
+        renderInspectorTooltipForTarget(target, getBoundingRectInTopViewport(target), tip);
+      }
+    }, 55);
+  }
+}
+
+function broadcastInspectorState() {
+  chrome.runtime.sendMessage({
+    type: 'INSPECTOR_STATE_CHANGED',
+    payload: { inspecting: isInspecting, frozen: isInspectorFrozen },
+  }).catch(() => {});
+}
+
+function commitInspectedElement(target: Element) {
+  const inspected: InspectedElement = inspectDomElement(target, document, 'pick');
+  chrome.storage.local.set({ buglens_last_inspected: inspected }).catch(() => {});
+  chrome.runtime.sendMessage({
+    type: 'ELEMENT_PICKED',
+    payload: inspected,
+  }).catch(() => {});
+  showToast(`🎯 Captured locator for "${inspected.name}"`);
+}
+
+function onInspectorMouseMove(e: MouseEvent) {
+  lastMouseClientX = e.clientX;
+  lastMouseClientY = e.clientY;
+  if (!isInspecting || isInspectorFrozen) return;
+  const path = e.composedPath ? e.composedPath() : [];
+  if (inspectorHost && path.includes(inspectorHost)) return;
+
+  const directTarget = e.target instanceof Element && !isOwnBugLensElement(e.target) ? e.target : null;
+  if (hoverRafId !== null) return;
+  hoverRafId = requestAnimationFrame(() => {
+    hoverRafId = null;
+    if (!isInspecting || isInspectorFrozen) return;
+    const hit = directTarget || deepElementFromPoint(lastMouseClientX, lastMouseClientY);
+    if (hit && hit !== hoveredTarget) {
+      hoveredTarget = hit;
+      updateInspectorHoverVisual(hoveredTarget, false);
+    }
+  });
+}
+
+function onInspectorBlockPointer(e: Event) {
+  if (!isInspecting) return;
+  const path = e.composedPath ? e.composedPath() : [];
+  if (inspectorHost && path.includes(inspectorHost)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+}
+
+function onInspectorClick(e: MouseEvent) {
+  if (!isInspecting) return;
+  const path = e.composedPath ? e.composedPath() : [];
+  if (inspectorHost && path.includes(inspectorHost)) return;
+
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+
+  const target =
+    isInspectorFrozen && hoveredTarget?.isConnected
+      ? hoveredTarget
+      : (e.target instanceof Element && !isOwnBugLensElement(e.target) ? e.target : null) ||
+        deepElementFromPoint(e.clientX, e.clientY);
+
+  if (target) {
+    hoveredTarget = target;
+    updateInspectorHoverVisual(target);
+    commitInspectedElement(target);
+  }
+}
+
+function attachIframeInspectorListeners() {
+  attachedIframeDocs = [];
+  document.querySelectorAll('iframe').forEach((frame) => {
+    try {
+      const fDoc = frame.contentDocument;
+      if (!fDoc) return;
+      fDoc.addEventListener('mousemove', onInspectorMouseMove, { capture: true, passive: true });
+      fDoc.addEventListener('click', onInspectorClick, true);
+      fDoc.addEventListener('mousedown', onInspectorBlockPointer, true);
+      fDoc.addEventListener('mouseup', onInspectorBlockPointer, true);
+      fDoc.addEventListener('keydown', onGlobalInspectorKeyDown, true);
+      attachedIframeDocs.push(fDoc);
+    } catch {
+      /* cross-origin iframe */
+    }
+  });
+}
+
+function detachIframeInspectorListeners() {
+  for (const fDoc of attachedIframeDocs) {
+    try {
+      fDoc.removeEventListener('mousemove', onInspectorMouseMove, true);
+      fDoc.removeEventListener('click', onInspectorClick, true);
+      fDoc.removeEventListener('mousedown', onInspectorBlockPointer, true);
+      fDoc.removeEventListener('mouseup', onInspectorBlockPointer, true);
+      fDoc.removeEventListener('keydown', onGlobalInspectorKeyDown, true);
+    } catch {
+      /* ignore detached frame */
+    }
+  }
+  attachedIframeDocs = [];
+}
+
+function startElementPicker(frozen = false) {
+  if (!isInspecting) {
+    isInspecting = true;
+    document.addEventListener('click', onInspectorClick, true);
+    document.addEventListener('mousedown', onInspectorBlockPointer, true);
+    document.addEventListener('mouseup', onInspectorBlockPointer, true);
+    document.addEventListener('pointerdown', onInspectorBlockPointer, true);
+    attachIframeInspectorListeners();
+  }
+  isInspectorFrozen = frozen;
+  ensureInspectorOverlay();
+  if (!hoveredTarget) {
+    hoveredTarget = deepElementFromPoint(lastMouseClientX, lastMouseClientY);
+  }
+  updateInspectorHoverVisual(hoveredTarget, true);
+  broadcastInspectorState();
+}
+
+function stopElementPicker() {
+  if (!isInspecting) return;
+  isInspecting = false;
+  isInspectorFrozen = false;
+  hoveredTarget = null;
+  if (hoverRafId !== null) {
+    cancelAnimationFrame(hoverRafId);
+    hoverRafId = null;
+  }
+  if (hoverTooltipTimer) {
+    clearTimeout(hoverTooltipTimer);
+    hoverTooltipTimer = null;
+  }
+  document.removeEventListener('click', onInspectorClick, true);
+  document.removeEventListener('mousedown', onInspectorBlockPointer, true);
+  document.removeEventListener('mouseup', onInspectorBlockPointer, true);
+  document.removeEventListener('pointerdown', onInspectorBlockPointer, true);
+  detachIframeInspectorListeners();
+  if (inspectorHost) {
+    inspectorHost.remove();
+    inspectorHost = null;
+    inspectorShadow = null;
+  }
+  broadcastInspectorState();
+}
+
+function toggleInspectorFreeze(): { inspecting: boolean; frozen: boolean } {
+  if (!isInspecting) {
+    const hit = deepElementFromPoint(lastMouseClientX, lastMouseClientY);
+    if (hit) hoveredTarget = hit;
+    startElementPicker(true);
+    if (hoveredTarget) {
+      commitInspectedElement(hoveredTarget);
+    }
+    showToast('❄️ Inspector Frozen (Alt+Shift+F) — Transient UI locked');
+    return { inspecting: isInspecting, frozen: isInspectorFrozen };
+  }
+
+  isInspectorFrozen = !isInspectorFrozen;
+  if (isInspectorFrozen) {
+    const hit = hoveredTarget || deepElementFromPoint(lastMouseClientX, lastMouseClientY);
+    if (hit) {
+      hoveredTarget = hit;
+      commitInspectedElement(hit);
+    }
+    showToast('❄️ Inspector Frozen (Alt+Shift+F)');
+  } else {
+    showToast('▶ Inspector Resumed');
+  }
+  updateInspectorHoverVisual(hoveredTarget, true);
+  broadcastInspectorState();
+  return { inspecting: isInspecting, frozen: isInspectorFrozen };
+}
+
+function onGlobalInspectorKeyDown(e: KeyboardEvent) {
+  if (e.altKey && e.shiftKey && (e.code === 'KeyF' || e.key.toLowerCase() === 'f')) {
+    e.preventDefault();
+    e.stopPropagation();
+    toggleInspectorFreeze();
+    return;
+  }
+  if (e.key === 'Escape' && isInspecting) {
+    e.preventDefault();
+    e.stopPropagation();
+    stopElementPicker();
+  }
+}
+
+document.addEventListener('mousemove', onInspectorMouseMove, { capture: true, passive: true });
+document.addEventListener('keydown', onGlobalInspectorKeyDown, true);
+
+function flashVerifiedElements(elements: Element[]) {
+  const first = elements[0];
+  if (first && first instanceof HTMLElement) {
+    try {
+      first.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    } catch {
+      /* ignore scroll failure */
+    }
+  }
+
+  const overlay = document.createElement('div');
+  overlay.id = '__buglens_verify_overlay__';
+  overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+
+  elements.slice(0, 20).forEach((el, idx) => {
+    const rect = getBoundingRectInTopViewport(el);
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const box = document.createElement('div');
+    box.style.cssText = `
+      position: fixed;
+      left: ${rect.left}px;
+      top: ${rect.top}px;
+      width: ${rect.width}px;
+      height: ${rect.height}px;
+      border: 2.5px solid #10b981;
+      background: rgba(16, 185, 129, 0.16);
+      border-radius: 5px;
+      box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+      box-sizing: border-box;
+      transition: opacity 0.35s ease;
+    `;
+    const badge = document.createElement('span');
+    badge.textContent = idx === 0 ? `✓ ${elements.length} match${elements.length === 1 ? '' : 'es'}` : `#${idx + 1}`;
+    badge.style.cssText = `
+      position: absolute;
+      top: -20px;
+      left: 0;
+      background: #10b981;
+      color: #052e16;
+      font-family: -apple-system, sans-serif;
+      font-size: 10px;
+      font-weight: 800;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    `;
+    box.appendChild(badge);
+    overlay.appendChild(box);
+  });
+
+  (document.documentElement || document.body).appendChild(overlay);
+  setTimeout(() => {
+    overlay.style.opacity = '0';
+    setTimeout(() => overlay.remove(), 350);
+  }, 1600);
+}
 
 // ─── Flush interval ───────────────────────────────────────────────────────────
 
@@ -1258,9 +1920,12 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   if ('currentSessionId' in changes) {
     const newSession = changes.currentSessionId.newValue;
     if (newSession) {
-      if (!isRecording) {
-        startRecording(newSession, currentStepCount, isPaused);
-      }
+      const nextPaused = 'isPaused' in changes ? !!changes.isPaused.newValue : isPaused;
+      const nextSteps =
+        'stepCount' in changes && typeof changes.stepCount.newValue === 'number'
+          ? changes.stepCount.newValue
+          : currentStepCount;
+      startRecording(newSession, nextSteps, nextPaused);
     } else {
       if (isRecording) {
         stopRecording();

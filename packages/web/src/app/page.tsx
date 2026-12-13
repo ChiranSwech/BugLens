@@ -20,7 +20,20 @@ import {
   Monitor,
 } from 'lucide-react';
 
-const BACKEND_URL = 'http://localhost:8080';
+const BACKEND_URL =
+  process.env.NEXT_PUBLIC_BACKEND_URL ||
+  process.env.NEXT_PUBLIC_API_BASE_URL ||
+  'http://localhost:8080';
+
+function getSafeExternalHref(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function Home() {
   const [token, setToken] = useState<string | null>(null);
@@ -124,12 +137,21 @@ export default function Home() {
   };
 
   const handleLogin = () => {
-    const redirectUri = encodeURIComponent('http://localhost:3000');
+    const redirectUri = encodeURIComponent(window.location.origin);
     // We send the frontend URL in the state param via redirect_uri query
     window.location.href = `${BACKEND_URL}/auth/google?redirect_uri=${redirectUri}`;
   };
 
   const handleLogout = () => {
+    const activeToken =
+      token ||
+      localStorage.getItem('buglens_token') ||
+      localStorage.getItem('bugbuddy_token');
+    fetch(`${BACKEND_URL}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: activeToken ? { Authorization: `Bearer ${activeToken}` } : {},
+    }).catch(() => {});
     localStorage.removeItem('buglens_token');
     localStorage.removeItem('bugbuddy_token');
     setToken(null);
@@ -380,19 +402,27 @@ export default function Home() {
                       )}
                     </div>
 
-                    {(selectedBug.bug_url || selectedBug.bugUrl) && (
-                      <div className="bg-[#1a1a22] border border-[#2e2e3a] rounded-xl p-5">
-                        <span className="text-xs font-bold text-[#818cf8] uppercase tracking-wider block mb-2">Target URL</span>
-                        <a
-                          href={selectedBug.bug_url || selectedBug.bugUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-sm text-[#818cf8] hover:underline flex items-center gap-1.5 break-all"
-                        >
-                          {selectedBug.bug_url || selectedBug.bugUrl} <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      </div>
-                    )}
+                    {(selectedBug.bug_url || selectedBug.bugUrl) && (() => {
+                      const rawTarget = selectedBug.bug_url || selectedBug.bugUrl;
+                      const safeTarget = getSafeExternalHref(rawTarget);
+                      return (
+                        <div className="bg-[#1a1a22] border border-[#2e2e3a] rounded-xl p-5">
+                          <span className="text-xs font-bold text-[#818cf8] uppercase tracking-wider block mb-2">Target URL</span>
+                          {safeTarget ? (
+                            <a
+                              href={safeTarget}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-sm text-[#818cf8] hover:underline flex items-center gap-1.5 break-all"
+                            >
+                              {rawTarget} <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          ) : (
+                            <span className="text-sm text-[#a09dc0] break-all">{rawTarget}</span>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {(selectedBug.test_data || selectedBug.testData) && (
                       <div className="bg-[#1a1a22] border border-[#2e2e3a] rounded-xl p-5">

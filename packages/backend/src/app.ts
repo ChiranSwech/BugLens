@@ -6,13 +6,14 @@ import rateLimit from '@fastify/rate-limit';
 import multipart from '@fastify/multipart';
 import { randomUUID } from 'crypto';
 
-import { config, isDev } from './config.js';
+import { config, isDev, isProd } from './config.js';
 import { authRoutes } from './auth/routes.js';
 import { bugRoutes } from './bugs/routes.js';
 import { sessionRoutes } from './sessions/routes.js';
 import { uploadRoutes } from './uploads/routes.js';
 import { aiRoutes } from './ai/routes.js';
 import { integrationRoutes } from './integrations/routes.js';
+import { isAllowedCorsOrigin } from './utils/security.js';
 
 export async function buildApp() {
   const loggerOpts = {
@@ -56,11 +57,27 @@ export async function buildApp() {
 
   // ─── CORS ────────────────────────────────────────────────────────────────
   await app.register(cors, {
-    origin: config.CORS_ORIGIN === '*' ? true : [config.CORS_ORIGIN],
-    credentials: true,
-    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'X-Request-ID', 'X-CSRF-Token', 'Authorization'],
-    maxAge: 86400, // 24 hours preflight cache
+    delegator: (req, callback) => {
+      const originHeader = req.headers.origin;
+      const baseCors = {
+        methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'X-Request-ID', 'X-CSRF-Token', 'Authorization'],
+        maxAge: 86400, // 24 hours preflight cache
+      };
+
+      if (!originHeader || isAllowedCorsOrigin(originHeader, config.CORS_ORIGIN, isProd)) {
+        callback(null, { ...baseCors, origin: true, credentials: true });
+        return;
+      }
+
+      if (config.CORS_ORIGIN.trim() === '*') {
+        // Never combine wildcard origin reflection with credentials=true
+        callback(null, { ...baseCors, origin: '*', credentials: false });
+        return;
+      }
+
+      callback(null, { ...baseCors, origin: false, credentials: false });
+    },
   });
 
   // ─── Cookie support (for HttpOnly refresh token cookies) ────────────────

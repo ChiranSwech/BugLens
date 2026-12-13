@@ -48,12 +48,18 @@ const ConfigSchema = z.object({
     .default('*')
     .transform((v) => {
       if (!v || v.trim() === '*') return '*';
-      let trimmed = v.trim();
-      if (trimmed === '*') return '*';
-      if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-        trimmed = `https://${trimmed}`;
-      }
-      return trimmed;
+      const normalized = v
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+        .map((entry) => {
+          if (entry === '*') return '*';
+          if (!entry.startsWith('http://') && !entry.startsWith('https://')) {
+            return `https://${entry}`;
+          }
+          return entry;
+        });
+      return normalized.length > 0 ? normalized.join(',') : '*';
     }),
   
   // API Base URL (used for OAuth redirect URIs)

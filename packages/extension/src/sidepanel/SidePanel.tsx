@@ -1,6 +1,25 @@
-import React, { useEffect, useState, useRef, useCallback } from 'react';
+import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { BugLensLogo } from '../components/BugLensLogo';
+import { SettingsTopBar, UnsavedSettingsDialog } from '../components/SettingsNavigation';
+import {
+  DEFAULT_EXTENSION_SETTINGS,
+  EXTENSION_SETTING_KEYS,
+  ExtensionSettingsState,
+  extractSettingsFromStorage,
+  hasUnsavedSettingsChanges,
+  normalizeSettingsForStorage,
+} from '../shared/settingsConfig';
 import { LOGO_DATA_URI } from '../assets/logoData';
+import { InspectorTab } from './InspectorTab';
+import { NetworkTab } from './NetworkTab';
+import { BugReproExportPanel } from './BugReproExportPanel';
+import { isFailedNetworkLog } from '../shared/networkGrouping';
+import {
+  escapeHtml,
+  highlightJsonToSafeHtml,
+  sanitizeExternalUrl,
+  sanitizeScreenshotUrl,
+} from '../shared/securityHelpers';
 import './sidepanel.css';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -11,11 +30,13 @@ interface CapturedEvent {
   timestamp: string;
   valueMasked?: string;
   cssSelector?: string;
+  xPath?: string;
   pageUrl?: string;
   pageTitle?: string;
   fromUrl?: string;
   toUrl?: string;
   scrollY?: number;
+  elementMeta?: Record<string, any>;
 }
 
 interface NetworkLog {
@@ -23,15 +44,22 @@ interface NetworkLog {
   method: string;
   url: string;
   status: number | null;
+  statusText?: string | null;
   type: string;
   duration: number | null;
   startTime: number;
+  wallTime?: number;
+  requestHeaders?: Record<string, string>;
+  responseHeaders?: Record<string, string>;
   failed: boolean;
   errorText?: string;
+  requestBody?: string;
   responseBody?: string;
+  pageUrl?: string;
+  pageTitle?: string;
 }
 
-type TabId = 'steps' | 'replay' | 'annotator' | 'network' | 'report';
+type TabId = 'steps' | 'inspect' | 'replay' | 'annotator' | 'network' | 'report';
 type Tool = 'arrow' | 'rect' | 'text' | 'blur';
 const COLORS = ['#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#a855f7', '#ffffff'];
 const ACTION_ICONS: Record<string, string> = {
@@ -40,6 +68,24 @@ const ACTION_ICONS: Record<string, string> = {
 const SEV_COLORS: Record<string, string> = {
   P0: '#ef4444', P1: '#f97316', P2: '#f59e0b', P3: '#3b82f6', P4: '#6b7280',
 };
+
+export const OPENAI_MODELS = [
+  { id: 'gpt-4o-mini', label: 'GPT-4o Mini (Default)', desc: 'Fast, lightweight & highly capable multimodal' },
+  { id: 'gpt-4o', label: 'GPT-4o (Flagship)', desc: 'High intelligence, advanced visual bug analysis' },
+  { id: 'gpt-4.5-preview', label: 'GPT-4.5 Preview', desc: 'Frontier multimodal reasoning' },
+  { id: 'o3-mini', label: 'o3-mini', desc: 'Fast advanced reasoning (text analysis)' },
+  { id: 'o1', label: 'o1', desc: 'Frontier reasoning model with vision support' },
+  { id: 'gpt-4-turbo', label: 'GPT-4 Turbo', desc: 'High capability legacy flagship' },
+  { id: 'custom', label: 'Custom Model ID...', desc: 'Specify your own custom model ID' },
+];
+
+export const CLAUDE_MODELS = [
+  { id: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku (Default)', desc: 'Fastest & most cost-efficient' },
+  { id: 'claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet (Recommended)', desc: 'Frontier intelligence for QA & defect synthesis' },
+  { id: 'claude-3-7-sonnet-20250219', label: 'Claude 3.7 Sonnet', desc: 'Next-gen hybrid reasoning' },
+  { id: 'claude-3-opus-20240229', label: 'Claude 3 Opus', desc: 'Deep contextual analysis' },
+  { id: 'custom', label: 'Custom Model ID...', desc: 'Specify your own custom Claude model ID' },
+];
 
 function hexToRgba(hex: string, alpha: number): string {
   const r = parseInt(hex.slice(1, 3), 16);
@@ -114,6 +160,10 @@ export const SidePanel: React.FC = () => {
   const [consoleLogs, setConsoleLogs] = useState<any[]>([]);
   const [storageSnapshot, setStorageSnapshot] = useState<Record<string, any>>({});
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [recordingState, setRecordingState] = useState<'idle' | 'recording' | 'paused'>('idle');
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isRecordingBusy, setIsRecordingBusy] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
 
   // Report form
   const [title, setTitle] = useState('');
@@ -135,6 +185,15 @@ export const SidePanel: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false);
 
   // Settings & Personal Keys (BYOK, Jira, Slack, Azure)
+  const [userAiProvider, setUserAiProvider] = useState<'auto' | 'openai' | 'claude'>('auto');
+  const [userOpenAiModel, setUserOpenAiModel] = useState('gpt-4o-mini');
+  const [userClaudeModel, setUserClaudeModel] = useState('claude-3-5-haiku-20241022');
+  const [userCustomOpenAiModel, setUserCustomOpenAiModel] = useState('');
+  const [userCustomClaudeModel, setUserCustomClaudeModel] = useState('');
+  const [showInlineModelSettings, setShowInlineModelSettings] = useState(false);
+  const [modelSaveFeedback, setModelSaveFeedback] = useState<string | null>(null);
+  const [lastUsedModelInfo, setLastUsedModelInfo] = useState<{ provider: string; model: string } | null>(null);
+
   const [userOpenAiKey, setUserOpenAiKey] = useState('');
   const [userClaudeKey, setUserClaudeKey] = useState('');
   const [userJiraUrl, setUserJiraUrl] = useState('');
@@ -146,26 +205,82 @@ export const SidePanel: React.FC = () => {
   const [userAzureOrg, setUserAzureOrg] = useState('');
   const [userAzureProject, setUserAzureProject] = useState('');
   const [userAzurePat, setUserAzurePat] = useState('');
+  const [savedSettings, setSavedSettings] = useState<ExtensionSettingsState>(DEFAULT_EXTENSION_SETTINGS);
+  const [showUnsavedSettingsPrompt, setShowUnsavedSettingsPrompt] = useState(false);
+  const showSettingsRef = useRef(false);
+
+  useEffect(() => {
+    showSettingsRef.current = showSettings;
+  }, [showSettings]);
+
+  const applySettingsSnapshot = useCallback((snapshot: ExtensionSettingsState) => {
+    setUserAiProvider(snapshot.userAiProvider);
+    setUserOpenAiModel(snapshot.userOpenAiModel);
+    setUserClaudeModel(snapshot.userClaudeModel);
+    setUserCustomOpenAiModel(snapshot.userCustomOpenAiModel);
+    setUserCustomClaudeModel(snapshot.userCustomClaudeModel);
+    setUserOpenAiKey(snapshot.userOpenAiKey);
+    setUserClaudeKey(snapshot.userClaudeKey);
+    setUserJiraUrl(snapshot.userJiraUrl);
+    setUserJiraEmail(snapshot.userJiraEmail);
+    setUserJiraToken(snapshot.userJiraToken);
+    setUserJiraProject(snapshot.userJiraProject);
+    setUserSlackWebhook(snapshot.userSlackWebhook);
+    setUserSlackChannel(snapshot.userSlackChannel);
+    setUserAzureOrg(snapshot.userAzureOrg);
+    setUserAzureProject(snapshot.userAzureProject);
+    setUserAzurePat(snapshot.userAzurePat);
+  }, []);
+
+  const currentSettingsObj = useMemo<ExtensionSettingsState>(() => ({
+    userAiProvider,
+    userOpenAiModel,
+    userClaudeModel,
+    userCustomOpenAiModel,
+    userCustomClaudeModel,
+    userOpenAiKey,
+    userClaudeKey,
+    userJiraUrl,
+    userJiraEmail,
+    userJiraToken,
+    userJiraProject,
+    userSlackWebhook,
+    userSlackChannel,
+    userAzureOrg,
+    userAzureProject,
+    userAzurePat,
+  }), [
+    userAiProvider,
+    userOpenAiModel,
+    userClaudeModel,
+    userCustomOpenAiModel,
+    userCustomClaudeModel,
+    userOpenAiKey,
+    userClaudeKey,
+    userJiraUrl,
+    userJiraEmail,
+    userJiraToken,
+    userJiraProject,
+    userSlackWebhook,
+    userSlackChannel,
+    userAzureOrg,
+    userAzureProject,
+    userAzurePat,
+  ]);
+
+  const hasUnsavedSettings = useMemo(
+    () => hasUnsavedSettingsChanges(currentSettingsObj, savedSettings),
+    [currentSettingsObj, savedSettings]
+  );
 
   useEffect(() => {
     const loadSettings = () => {
-      chrome.storage.local.get([
-        'userOpenAiKey', 'userClaudeKey',
-        'userJiraUrl', 'userJiraEmail', 'userJiraToken', 'userJiraProject',
-        'userSlackWebhook', 'userSlackChannel',
-        'userAzureOrg', 'userAzureProject', 'userAzurePat'
-      ], (res) => {
-        if (res.userOpenAiKey) setUserOpenAiKey(res.userOpenAiKey);
-        if (res.userClaudeKey) setUserClaudeKey(res.userClaudeKey);
-        if (res.userJiraUrl) setUserJiraUrl(res.userJiraUrl);
-        if (res.userJiraEmail) setUserJiraEmail(res.userJiraEmail);
-        if (res.userJiraToken) setUserJiraToken(res.userJiraToken);
-        if (res.userJiraProject) setUserJiraProject(res.userJiraProject);
-        if (res.userSlackWebhook) setUserSlackWebhook(res.userSlackWebhook);
-        if (res.userSlackChannel) setUserSlackChannel(res.userSlackChannel);
-        if (res.userAzureOrg) setUserAzureOrg(res.userAzureOrg);
-        if (res.userAzureProject) setUserAzureProject(res.userAzureProject);
-        if (res.userAzurePat) setUserAzurePat(res.userAzurePat);
+      chrome.storage.local.get([...EXTENSION_SETTING_KEYS], (res) => {
+        const loaded = extractSettingsFromStorage(res);
+        setSavedSettings(loaded);
+        if (!showSettingsRef.current) {
+          applySettingsSnapshot(loaded);
+        }
       });
     };
 
@@ -180,30 +295,66 @@ export const SidePanel: React.FC = () => {
     return () => {
       chrome.storage.onChanged.removeListener(storageListener);
     };
+  }, [applySettingsSnapshot]);
+
+  const handleSaveInlineModelSettings = () => {
+    const trimmedCustomOpenAi = userCustomOpenAiModel.trim();
+    const trimmedCustomClaude = userCustomClaudeModel.trim();
+    const trimmedOpenAiKey = userOpenAiKey.trim();
+    const trimmedClaudeKey = userClaudeKey.trim();
+    chrome.storage.local.set({
+      userAiProvider,
+      userOpenAiModel,
+      userClaudeModel,
+      userCustomOpenAiModel: trimmedCustomOpenAi,
+      userCustomClaudeModel: trimmedCustomClaude,
+      userOpenAiKey: trimmedOpenAiKey,
+      userClaudeKey: trimmedClaudeKey,
+    }, () => {
+      setSavedSettings((prev) => ({
+        ...prev,
+        userAiProvider,
+        userOpenAiModel,
+        userClaudeModel,
+        userCustomOpenAiModel: trimmedCustomOpenAi,
+        userCustomClaudeModel: trimmedCustomClaude,
+        userOpenAiKey: trimmedOpenAiKey,
+        userClaudeKey: trimmedClaudeKey,
+      }));
+      setModelSaveFeedback('Saved! Model updated.');
+      setTimeout(() => setModelSaveFeedback(null), 3000);
+    });
+  };
+
+  const handleOpenSettings = useCallback(() => {
+    setShowUnsavedSettingsPrompt(false);
+    setShowSettings(true);
   }, []);
 
+  const handleDiscardSettingsAndBack = useCallback(() => {
+    applySettingsSnapshot(savedSettings);
+    setShowUnsavedSettingsPrompt(false);
+    setShowSettings(false);
+  }, [applySettingsSnapshot, savedSettings]);
+
+  const handleRequestCloseSettings = useCallback(() => {
+    if (hasUnsavedSettings) {
+      setShowUnsavedSettingsPrompt(true);
+    } else {
+      setShowUnsavedSettingsPrompt(false);
+      setShowSettings(false);
+    }
+  }, [hasUnsavedSettings]);
+
   const handleSaveSettings = useCallback(() => {
-    chrome.storage.local.set({
-      userOpenAiKey: userOpenAiKey.trim(),
-      userClaudeKey: userClaudeKey.trim(),
-      userJiraUrl: userJiraUrl.trim(),
-      userJiraEmail: userJiraEmail.trim(),
-      userJiraToken: userJiraToken.trim(),
-      userJiraProject: userJiraProject.trim().toUpperCase(),
-      userSlackWebhook: userSlackWebhook.trim(),
-      userSlackChannel: userSlackChannel.trim(),
-      userAzureOrg: userAzureOrg.trim(),
-      userAzureProject: userAzureProject.trim(),
-      userAzurePat: userAzurePat.trim(),
-    }, () => {
+    const normalized = normalizeSettingsForStorage(currentSettingsObj);
+    chrome.storage.local.set(normalized, () => {
+      applySettingsSnapshot(normalized);
+      setSavedSettings(normalized);
+      setShowUnsavedSettingsPrompt(false);
       setShowSettings(false);
     });
-  }, [
-    userOpenAiKey, userClaudeKey,
-    userJiraUrl, userJiraEmail, userJiraToken, userJiraProject,
-    userSlackWebhook, userSlackChannel,
-    userAzureOrg, userAzureProject, userAzurePat
-  ]);
+  }, [applySettingsSnapshot, currentSettingsObj]);
   // Integration toggles
   const [jiraChecked, setJiraChecked] = useState(false);
   const [jiraIssueType, setJiraIssueType] = useState<'Bug' | 'Task' | 'Story' | 'Improvement'>('Bug');
@@ -393,17 +544,21 @@ export const SidePanel: React.FC = () => {
     }
   };
 
-  // Network filter
-  const [netSearch, setNetSearch] = useState('');
-  const [showFailedOnly, setShowFailedOnly] = useState(false);
+  // Load data (batched in parallel; page storage snapshot is captured on demand / stop / initial open)
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadData = useCallback(async (includePageStorage = false) => {
+    const [evRes, ssRes, netRes, consoleRes, recRes] = await Promise.all([
+      chrome.runtime.sendMessage({ type: 'GET_SESSION_EVENTS' }).catch(() => null),
+      chrome.runtime.sendMessage({ type: 'GET_SCREENSHOTS' }).catch(() => null),
+      chrome.runtime.sendMessage({ type: 'GET_NETWORK_LOGS' }).catch(() => null),
+      chrome.runtime.sendMessage({ type: 'GET_CONSOLE_LOGS' }).catch(() => null),
+      chrome.runtime.sendMessage({ type: 'GET_RECORDING_STATE' }).catch(() => null),
+    ]);
 
-  // Load data
-  const loadData = useCallback(async () => {
-    const evRes = await chrome.runtime.sendMessage({ type: 'GET_SESSION_EVENTS' });
     if (evRes?.events) {
       setEvents(evRes.events);
       setSessionId(evRes.sessionId);
-      
+
       // Auto-extract test data from INPUT events if testData is empty
       // Keep only the LAST input event for each unique field (grouped by elementLabel or cssSelector)
       const inputEventsMap = new Map<string, any>();
@@ -439,16 +594,17 @@ export const SidePanel: React.FC = () => {
         }).join('\n');
       });
     }
-    const ssRes = await chrome.runtime.sendMessage({ type: 'GET_SCREENSHOTS' });
     if (ssRes?.screenshots) setScreenshots(ssRes.screenshots);
-    const netRes = await chrome.runtime.sendMessage({ type: 'GET_NETWORK_LOGS' });
     if (netRes?.logs) setNetworkLogs(netRes.logs);
-    const consoleRes = await chrome.runtime.sendMessage({ type: 'GET_CONSOLE_LOGS' });
     if (consoleRes?.logs) setConsoleLogs(consoleRes.logs);
+    if (recRes) {
+      if (typeof recRes.isAuthenticated === 'boolean') setIsAuthenticated(recRes.isAuthenticated);
+      setRecordingState(recRes.sessionId ? (recRes.isPaused ? 'paused' : 'recording') : 'idle');
+    }
 
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tabs[0]?.id) {
+      if (includePageStorage && tabs[0]?.id) {
         const snap = await chrome.tabs.sendMessage(tabs[0].id, { type: 'CAPTURE_STORAGE' });
         if (snap) setStorageSnapshot(snap);
       }
@@ -459,24 +615,218 @@ export const SidePanel: React.FC = () => {
     } catch (e) { /* ignore */ }
   }, []);
 
+  const scheduleLoadData = useCallback((includePageStorage = false) => {
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      loadData(includePageStorage).catch(() => { });
+    }, 150);
+  }, [loadData]);
+
   useEffect(() => {
-    loadData();
+    loadData(true);
+
+    chrome.storage.local.get(['buglens_desired_tab'], (res) => {
+      if (res.buglens_desired_tab) {
+        setTab(res.buglens_desired_tab as TabId);
+        chrome.storage.local.remove(['buglens_desired_tab']).catch(() => { });
+      }
+    });
+
+    const storageWatcher = (changes: { [key: string]: chrome.storage.StorageChange }, areaName: string) => {
+      if (areaName !== 'local') return;
+      if (changes.buglens_desired_tab?.newValue) {
+        setTab(changes.buglens_desired_tab.newValue as TabId);
+        chrome.storage.local.remove(['buglens_desired_tab']).catch(() => { });
+      }
+      if (changes.networkLogs && Array.isArray(changes.networkLogs.newValue)) {
+        setNetworkLogs(changes.networkLogs.newValue as NetworkLog[]);
+      }
+      if (changes.consoleLogs && Array.isArray(changes.consoleLogs.newValue)) {
+        setConsoleLogs(changes.consoleLogs.newValue as any[]);
+      }
+      if (changes.sessionEvents && Array.isArray(changes.sessionEvents.newValue)) {
+        setEvents(changes.sessionEvents.newValue as CapturedEvent[]);
+      }
+      if (
+        changes.sessionScreenshots &&
+        changes.sessionScreenshots.newValue &&
+        typeof changes.sessionScreenshots.newValue === 'object'
+      ) {
+        setScreenshots(changes.sessionScreenshots.newValue as Record<number, string>);
+      }
+    };
+    chrome.storage.onChanged.addListener(storageWatcher);
 
     // Listen for live updates
     const handler = (msg: any) => {
       if (msg.type === 'SCREENSHOT_TAKEN') {
         setScreenshots(prev => ({ ...prev, [msg.payload.stepIndex]: msg.payload.dataUrl }));
       }
-      if (msg.type === 'STEP_COUNT_UPDATED') loadData();
+      if (msg.type === 'STEP_COUNT_UPDATED') {
+        scheduleLoadData(false);
+      }
+      if (msg.type === 'RECORDING_STATE_CHANGED' && msg.payload) {
+        const p = msg.payload;
+        if (typeof p.isAuthenticated === 'boolean') setIsAuthenticated(p.isAuthenticated);
+        setRecordingState(p.sessionId ? (p.isPaused ? 'paused' : 'recording') : 'idle');
+        scheduleLoadData(!p.sessionId);
+      }
     };
     chrome.runtime.onMessage.addListener(handler);
-    return () => chrome.runtime.onMessage.removeListener(handler);
-  }, [loadData]);
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      chrome.runtime.onMessage.removeListener(handler);
+      chrome.storage.onChanged.removeListener(storageWatcher);
+    };
+  }, [loadData, scheduleLoadData]);
+
+  // ── SidePanel Recording & Auth Controls ───────────────────────────────────
+  const handleSidePanelLogin = async () => {
+    setError(null);
+    setIsSigningIn(true);
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'LOGIN' });
+      if (res?.success) {
+        setIsAuthenticated(true);
+      } else {
+        setError(res?.error || 'Google sign-in failed. You can still use Record Locally.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Google sign-in failed.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSidePanelLogout = async () => {
+    setError(null);
+    setIsSigningIn(true);
+    try {
+      await chrome.runtime.sendMessage({ type: 'LOGOUT' });
+      setIsAuthenticated(false);
+      setRecordingState('idle');
+      setShowUnsavedSettingsPrompt(false);
+      setShowSettings(false);
+    } catch (err: any) {
+      setError(err?.message || 'Sign out failed.');
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const buildDeviceFingerprint = useCallback(
+    (activeTab?: chrome.tabs.Tab, fallbackUrl?: string) => {
+      const candidateUrls = [
+        activeTab?.url,
+        fallbackUrl,
+        events.find((ev) => ev.toUrl || ev.pageUrl)?.pageUrl,
+      ];
+      const validUrl =
+        candidateUrls.find((u) => typeof u === 'string' && /^https?:\/\//i.test(u)) ||
+        'https://buglens.local/';
+      return {
+        os: navigator.platform || 'Unknown',
+        browser: 'Chrome',
+        browserVersion: navigator.userAgent.match(/Chrome\/([\d.]+)/)?.[1] ?? 'unknown',
+        viewportWidth: activeTab?.width ?? 1280,
+        viewportHeight: activeTab?.height ?? 800,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        language: navigator.language || 'en-US',
+        url: validUrl.slice(0, 2048),
+        userAgent: navigator.userAgent.slice(0, 500),
+      };
+    },
+    [events]
+  );
+
+  const handleStartRecording = async (localOnly = false) => {
+    setError(null);
+    setIsRecordingBusy(true);
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const activeTab = tabs[0];
+      const url = activeTab?.url ?? '';
+      if (url.startsWith('chrome://') || url.startsWith('edge://') || url.startsWith('chrome-extension://')) {
+        setError('Switch to a regular webpage tab (not chrome:// or edge://) before recording.');
+        return;
+      }
+
+      if (localOnly || !isAuthenticated) {
+        const res = await chrome.runtime.sendMessage({ type: 'START_LOCAL_SESSION' });
+        if (res?.sessionId) {
+          setSessionId(res.sessionId);
+          setRecordingState('recording');
+          setEvents([]);
+          setScreenshots({});
+          setNetworkLogs([]);
+          setConsoleLogs([]);
+          setTab('steps');
+        } else {
+          setError(res?.error || 'Could not start local recording.');
+        }
+        return;
+      }
+
+      const deviceFingerprint = buildDeviceFingerprint(activeTab, url);
+      const res = await chrome.runtime.sendMessage({ type: 'START_SESSION', payload: { deviceFingerprint } });
+      if (res?.sessionId) {
+        setSessionId(res.sessionId);
+        setRecordingState('recording');
+        setEvents([]);
+        setScreenshots({});
+        setNetworkLogs([]);
+        setConsoleLogs([]);
+        setTab('steps');
+      } else {
+        if (res?.authExpired || res?.status === 401 || res?.status === 403) {
+          setIsAuthenticated(false);
+        }
+        setError(res?.error || 'Could not start cloud session. Try Record Locally.');
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Failed to start recording.');
+    } finally {
+      setIsRecordingBusy(false);
+    }
+  };
+
+  const handlePauseResumeRecording = async () => {
+    if (recordingState === 'recording') {
+      setRecordingState('paused');
+      await chrome.runtime.sendMessage({ type: 'PAUSE_RECORDING' }).catch(() => { });
+    } else if (recordingState === 'paused') {
+      setRecordingState('recording');
+      await chrome.runtime.sendMessage({ type: 'RESUME_RECORDING' }).catch(() => { });
+    }
+  };
+
+  const handleStopRecording = async () => {
+    setIsRecordingBusy(true);
+    try {
+      await chrome.runtime.sendMessage({ type: 'END_SESSION', payload: { status: 'COMPLETED' } });
+      setRecordingState('idle');
+      await loadData(true);
+    } finally {
+      setIsRecordingBusy(false);
+    }
+  };
+
+  const handleSnapScreenshot = async () => {
+    await chrome.runtime.sendMessage({ type: 'CAPTURE_SCREENSHOT' }).catch(() => { });
+    await loadData();
+  };
 
   // ── Delete step ──────────────────────────────────────────────────────────
   const deleteStep = (idx: number) => {
     // Send to background to handle persistence, re-indexing, and syncing
-    chrome.runtime.sendMessage({ type: 'DELETE_STEP', payload: { stepIndex: idx } }).catch(() => {});
+    chrome.runtime.sendMessage({ type: 'DELETE_STEP', payload: { stepIndex: idx } }).catch(() => { });
 
     // Optimistic local update
     setEvents(prev => prev.filter((_, i) => i !== idx));
@@ -634,12 +984,18 @@ export const SidePanel: React.FC = () => {
 
   const saveAnnotation = () => {
     if (annotatorStep === null || !canvasRef.current) return;
+    const stepIdx = annotatorStep;
     const dataUrl = canvasRef.current.toDataURL('image/jpeg', 0.92);
-    setScreenshots(prev => ({ ...prev, [annotatorStep]: dataUrl }));
-    chrome.storage.local.get('sessionScreenshots', (r) => {
-      const existing = r.sessionScreenshots ?? {};
-      existing[annotatorStep] = dataUrl;
-      chrome.storage.local.set({ sessionScreenshots: existing });
+    setScreenshots(prev => ({ ...prev, [stepIdx]: dataUrl }));
+    chrome.runtime.sendMessage({
+      type: 'UPDATE_SCREENSHOT',
+      payload: { stepIndex: stepIdx, dataUrl },
+    }).catch(() => {
+      chrome.storage.local.get('sessionScreenshots', (r) => {
+        const existing = r.sessionScreenshots ?? {};
+        existing[stepIdx] = dataUrl;
+        chrome.storage.local.set({ sessionScreenshots: existing });
+      });
     });
     setTab('steps');
   };
@@ -693,6 +1049,14 @@ export const SidePanel: React.FC = () => {
         line: c.line,
       }));
 
+    const activeOpenAiModel = userOpenAiModel === 'custom' && userCustomOpenAiModel.trim()
+      ? userCustomOpenAiModel.trim()
+      : userOpenAiModel;
+    const activeClaudeModel = userClaudeModel === 'custom' && userCustomClaudeModel.trim()
+      ? userCustomClaudeModel.trim()
+      : userClaudeModel;
+    const activeModel = userAiProvider === 'claude' ? activeClaudeModel : activeOpenAiModel;
+
     const res = await chrome.runtime.sendMessage({
       type: 'GENERATE_AI_CONTENT',
       payload: {
@@ -702,12 +1066,17 @@ export const SidePanel: React.FC = () => {
         screenshots: candidateShots,
         bugUrl,
         testData,
+        providerOverride: userAiProvider,
+        modelOverride: activeModel,
       },
     });
     setIsGenerating(false);
     if (res?.error) {
       setError(res.error);
       return;
+    }
+    if (res?.provider && res?.model) {
+      setLastUsedModelInfo({ provider: res.provider, model: res.model });
     }
     if (res?.title) setTitle(res.title);
     if (res?.description) setDescription(res.description);
@@ -724,19 +1093,45 @@ export const SidePanel: React.FC = () => {
   // ── Submit ────────────────────────────────────────────────────────────────
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    let activeSessionId = sessionId;
-    if (!activeSessionId) {
-      try {
-        const stored = await chrome.storage.local.get(['currentSessionId', 'lastSessionId']);
-        activeSessionId = stored.currentSessionId || stored.lastSessionId || crypto.randomUUID();
-        setSessionId(activeSessionId);
-      } catch {
-        activeSessionId = crypto.randomUUID();
-        setSessionId(activeSessionId);
-      }
+    if (!events || events.length === 0) {
+      setError('At least 1 recorded step is required before submitting to the cloud backend.');
+      return;
     }
+
     setIsSubmitting(true); setError(null);
     try {
+      let activeSessionId = sessionId;
+      if (!activeSessionId) {
+        try {
+          const stored = await chrome.storage.local.get(['currentSessionId', 'lastSessionId']);
+          activeSessionId = stored.currentSessionId || stored.lastSessionId || null;
+        } catch {
+          activeSessionId = null;
+        }
+      }
+
+      if (!activeSessionId || activeSessionId.startsWith('local-')) {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => [] as chrome.tabs.Tab[]);
+        const promoted = await chrome.runtime.sendMessage({
+          type: 'PROMOTE_LOCAL_SESSION',
+          payload: { deviceFingerprint: buildDeviceFingerprint(tabs[0], bugUrl) },
+        });
+        if (!promoted?.sessionId) {
+          if (promoted?.authExpired) {
+            setIsAuthenticated(false);
+          }
+          throw new Error(promoted?.error || 'Please sign in with Google before submitting to the cloud backend.');
+        }
+        activeSessionId = promoted.sessionId;
+        setSessionId(activeSessionId);
+      }
+
+      const VALID_STEP_ACTIONS = new Set([
+        'CLICK', 'INPUT', 'SCROLL', 'NAVIGATE', 'FOCUS', 'BLUR',
+        'SCREENSHOT', 'ANNOTATION', 'PAUSE', 'RESUME',
+        'NETWORK_FAILURE', 'CONSOLE_ERROR', 'HOVER',
+      ]);
+
       // Compress each screenshot to JPEG before embedding.
       const screenshotEntries = await Promise.all(
         Object.entries(screenshots || {}).map(async ([idx, dataUrl]) => {
@@ -760,18 +1155,22 @@ export const SidePanel: React.FC = () => {
         description,
         severity,
         reproductionConfidence: 90,
-        steps: (events || []).map((ev, i) => ({
-          order: i + 1,
-          actionType: (ev.actionType || 'CLICK').toUpperCase(),
-          elementLabel: (ev.elementLabel || 'Element').slice(0, 499),
-          timestamp: ev.timestamp || new Date().toISOString(),
-          valueMasked: ev.valueMasked || undefined,
-          cssSelector: (ev.cssSelector || '').slice(0, 1999) || undefined,
-          pageUrl: (ev.pageUrl || '').slice(0, 1999) || undefined,
-          pageTitle: (ev.pageTitle || '').slice(0, 999) || undefined,
-        })),
+        steps: events.map((ev, i) => {
+          const action = (ev.actionType || 'CLICK').toUpperCase();
+          return {
+            order: i + 1,
+            actionType: VALID_STEP_ACTIONS.has(action) ? action : 'CLICK',
+            elementLabel: (ev.elementLabel || 'Element').slice(0, 499),
+            timestamp: ev.timestamp || new Date().toISOString(),
+            valueMasked: ev.valueMasked || undefined,
+            cssSelector: (ev.cssSelector || '').slice(0, 1999) || undefined,
+            xPath: (ev.xPath || '').slice(0, 1999) || undefined,
+            pageUrl: (ev.pageUrl || '').slice(0, 1999) || undefined,
+            pageTitle: (ev.pageTitle || '').slice(0, 999) || undefined,
+          };
+        }),
         attachments: screenshotUrls,
-        networkLogs: attachNetwork ? (networkLogs || []).filter(l => l && (l.failed || (l.status && l.status >= 400) || l.errorText)).slice(0, 50).map(l => ({ ...l, url: (l.url || '').slice(0, 19999) })) : [],
+        networkLogs: attachNetwork ? (networkLogs || []).filter((l) => isFailedNetworkLog(l)).slice(0, 50).map(l => ({ ...l, url: (l.url || '').slice(0, 19999) })) : [],
         integrations,
         expectedResult: expectedResult.trim() || undefined,
         actualResult: actualResult.trim() || undefined,
@@ -785,7 +1184,7 @@ export const SidePanel: React.FC = () => {
         type: 'API_REQUEST',
         payload: { url: '/v1/bugs', options: { method: 'POST', body: JSON.stringify(payload) } },
       });
-      
+
       if (res.error) {
         if (res.details?.errors && Array.isArray(res.details.errors)) {
           const msgs = res.details.errors.map((e: any) => `${e.path?.join('.') || 'body'}: ${e.message}`).join(', ');
@@ -866,7 +1265,7 @@ export const SidePanel: React.FC = () => {
       }
 
       setSuccess(true);
-      await chrome.storage.local.remove(['sessionEvents', 'currentSessionId', 'stepCount', 'lastSessionId', 'sessionScreenshots', 'networkLogs']);
+      await chrome.runtime.sendMessage({ type: 'CLEAR_SESSION_DATA' }).catch(() => { });
     } catch (err: any) {
       setError(err.message || 'Submission failed');
     } finally {
@@ -1037,7 +1436,7 @@ export const SidePanel: React.FC = () => {
       setAzureSubmitting(false);
     }
   };
-  
+
   const copyLocalStepsToClipboard = () => {
     const text = testSummary || events.map((ev, i) => {
       const target = ev.elementLabel || 'element';
@@ -1055,32 +1454,54 @@ export const SidePanel: React.FC = () => {
     navigator.clipboard.writeText(text).then(() => {
       setCopiedSteps(true);
       setTimeout(() => setCopiedSteps(false), 2000);
-    }).catch(() => {});
+    }).catch(() => { });
   };
 
   const exportAsHTML = () => {
-    const stepsHtml = events.map((ev, i) => `
+    const safeTitle = escapeHtml(title || 'Unnamed Bug');
+    const safeSeverity = escapeHtml(severity || 'P2');
+    const safeBugUrl = sanitizeExternalUrl(bugUrl);
+    const safeDescription = escapeHtml(description || 'No description provided.');
+    const safeExpectedResult = escapeHtml(expectedResult);
+    const safeActualResult = escapeHtml(actualResult);
+    const safeTestData = escapeHtml(testData);
+    const safeTriageComponent = escapeHtml(triageResult?.affectedComponent || '');
+    const safeTriageRootCause = escapeHtml(triageResult?.rootCause || '');
+    const safeTriageTechSummary = escapeHtml(triageResult?.technicalSummary || '');
+    const safeTriageSuggestedFix = escapeHtml(triageResult?.suggestedFix || '');
+
+    const stepsHtml = events.map((ev, i) => {
+      const actionTypeRaw = String(ev.actionType || 'ACTION');
+      const actionIcon = escapeHtml(ACTION_ICONS[actionTypeRaw.toUpperCase()] ?? '▶');
+      const safeActionType = escapeHtml(actionTypeRaw);
+      const safeElementLabel = escapeHtml(ev.elementLabel || 'element');
+      const safePageUrl = ev.pageUrl ? escapeHtml(ev.pageUrl) : '';
+      const safeStepTime = escapeHtml(new Date(ev.timestamp).toLocaleTimeString());
+      const safeShotSrc = sanitizeScreenshotUrl(screenshots[i]);
+
+      return `
       <div class="step-card">
         <div class="step-header">
           <div class="step-num">${i + 1}</div>
           <div class="step-body">
             <div class="step-action">
-              <span class="action-icon">${ACTION_ICONS[ev.actionType.toUpperCase()] ?? '▶'}</span>
-              <span class="action-type">${ev.actionType}</span>
+              <span class="action-icon">${actionIcon}</span>
+              <span class="action-type">${safeActionType}</span>
             </div>
-            <div class="step-label">${ev.actionType} on <strong>${ev.elementLabel || 'element'}</strong></div>
+            <div class="step-label">${safeActionType} on <strong>${safeElementLabel}</strong></div>
             <div class="step-meta">
-              ${ev.pageUrl ? `<span class="step-url">${ev.pageUrl}</span>` : ''}
-              <span class="step-time">${new Date(ev.timestamp).toLocaleTimeString()}</span>
+              ${safePageUrl ? `<span class="step-url">${safePageUrl}</span>` : ''}
+              <span class="step-time">${safeStepTime}</span>
             </div>
           </div>
         </div>
-        ${screenshots[i] && typeof screenshots[i] === 'string' && (screenshots[i].startsWith('data:') || screenshots[i].startsWith('http')) ? `
-        <div class="step-screenshot lightbox-trigger" data-src="${screenshots[i]}" data-caption="Step ${i + 1} screenshot">
-          <img src="${screenshots[i]}" alt="Step ${i + 1}" style="cursor: zoom-in;" onerror="this.onerror=null;this.parentElement.style.display='none';" />
+        ${safeShotSrc ? `
+        <div class="step-screenshot lightbox-trigger" data-src="${escapeHtml(safeShotSrc)}" data-caption="Step ${i + 1} screenshot">
+          <img src="${escapeHtml(safeShotSrc)}" alt="Step ${i + 1}" style="cursor: zoom-in;" data-hide-on-error="true" />
         </div>` : ''}
       </div>
-    `).join('');
+    `;
+    }).join('');
     const stepsSummaryText = formatStepsOnSeparateLines(testSummary || events.map((ev, i) => {
       const target = ev.elementLabel || 'element';
       const action = ev.actionType.toUpperCase();
@@ -1098,20 +1519,26 @@ export const SidePanel: React.FC = () => {
     const logsHtml = (networkLogs || []).filter(l => l && (l.failed || (l.status && l.status >= 400) || l.errorText)).map(l => `
       <details class="log-details failed">
         <summary class="log-summary">
-          <div class="log-method">${l.method}</div>
-          <div class="log-url">${l.url}</div>
-          <div class="log-status">${l.status ?? 'Failed'}</div>
+          <div class="log-method">${escapeHtml(l.method)}</div>
+          <div class="log-url">${escapeHtml(l.url)}</div>
+          <div class="log-status">${escapeHtml(l.status ?? 'Failed')}</div>
         </summary>
-        ${l.responseBody ? `<div class="log-body"><strong>Response Body:</strong><pre>${l.responseBody}</pre></div>` : '<div class="log-body">No response body captured.</div>'}
+        ${l.responseBody ? `<div class="log-body"><strong>Response Body:</strong><pre>${escapeHtml(l.responseBody)}</pre></div>` : '<div class="log-body">No response body captured.</div>'}
       </details>
     `).join('') || '<p class="empty-state">No failed network logs captured.</p>';
 
-    const cLogsHtml = (consoleLogs || []).map((l: any) => `
-      <div class="console-card ${l.type === 'error' || l.type === 'exception' ? 'failed' : ''}">
-        <div class="console-type badge-${l.type}">${l.type.toUpperCase()}</div>
-        <div class="console-text">${l.text}</div>
+    const ALLOWED_CONSOLE_TYPES = new Set(['log', 'warn', 'error', 'info', 'debug', 'exception']);
+    const cLogsHtml = (consoleLogs || []).map((l: any) => {
+      const rawType = String(l?.type || 'log').toLowerCase();
+      const safeTypeClass = ALLOWED_CONSOLE_TYPES.has(rawType) ? rawType : 'log';
+      const safeTypeLabel = escapeHtml(rawType.toUpperCase());
+      return `
+      <div class="console-card ${safeTypeClass === 'error' || safeTypeClass === 'exception' ? 'failed' : ''}">
+        <div class="console-type badge-${safeTypeClass}">${safeTypeLabel}</div>
+        <div class="console-text">${escapeHtml(l?.text)}</div>
       </div>
-    `).join('') || '<p class="empty-state">No console logs captured.</p>';
+    `;
+    }).join('') || '<p class="empty-state">No console logs captured.</p>';
 
     const ua = navigator.userAgent;
     let browserName = 'Unknown Browser';
@@ -1127,6 +1554,11 @@ export const SidePanel: React.FC = () => {
     else if (ua.includes('X11')) osName = 'UNIX';
 
     const resolution = `${window.screen.width}x${window.screen.height}`;
+    const safeOsName = escapeHtml(osName);
+    const safeBrowserName = escapeHtml(browserName);
+    const safeResolution = escapeHtml(resolution);
+    const safeUa = escapeHtml(ua);
+    const mainScreenshotSrc = mainImageIndex !== null ? sanitizeScreenshotUrl(screenshots[mainImageIndex]) : '';
 
     return `
 <!DOCTYPE html>
@@ -1134,7 +1566,7 @@ export const SidePanel: React.FC = () => {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bug Report: ${title || 'Unnamed Bug'}</title>
+  <title>Bug Report: ${safeTitle}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -1831,7 +2263,7 @@ export const SidePanel: React.FC = () => {
     
     <!-- Test Details Main Section -->
       <div class="brand" style="display: flex; align-items: center; gap: 10px;">
-        <img class="brand-logo-img" width="36" height="36" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAAtGVYSWZJSSoACAAAAAYAEgEDAAEAAAABAAAAGgEFAAEAAABWAAAAGwEFAAEAAABeAAAAKAEDAAEAAAACAAAAEwIDAAEAAAABAAAAaYcEAAEAAABmAAAAAAAAAGAAAAABAAAAYAAAAAEAAAAGAACQBwAEAAAAMDIxMAGRBwAEAAAAAQIDAACgBwAEAAAAMDEwMAGgAwABAAAA//8AAAKgBAABAAAAAAIAAAOgBAABAAAAAAIAAAAAAAADoLWNAAAACXBIWXMAAA7EAAAOxAGVKw4bAAAFZGlUWHRYTUw6Y29tLmFkb2JlLnhtcAAAAAAAPD94cGFja2V0IGJlZ2luPSfvu78nIGlkPSdXNU0wTXBDZWhpSHpyZVN6TlRjemtjOWQnPz4KPHg6eG1wbWV0YSB4bWxuczp4PSdhZG9iZTpuczptZXRhLyc+CjxyZGY6UkRGIHhtbG5zOnJkZj0naHR0cDovL3d3dy53My5vcmcvMTk5OS8wMi8yMi1yZGYtc3ludGF4LW5zIyc+CgogPHJkZjpEZXNjcmlwdGlvbiByZGY6YWJvdXQ9JycKICB4bWxuczpBdHRyaWI9J2h0dHA6Ly9ucy5hdHRyaWJ1dGlvbi5jb20vYWRzLzEuMC8nPgogIDxBdHRyaWI6QWRzPgogICA8cmRmOlNlcT4KICAgIDxyZGY6bGkgcmRmOnBhcnNlVHlwZT0nUmVzb3VyY2UnPgogICAgIDxBdHRyaWI6Q3JlYXRlZD4yMDI2LTA4LTE1PC9BdHRyaWI6Q3JlYXRlZD4KICAgICA8QXR0cmliOkRhdGE+eyZxdW90O2RvYyZxdW90OzomcXVvdDtEQUhTWTdjM3FQNCZxdW90OywmcXVvdDt1c2VyJnF1b3Q7OiZxdW90O1VBRUxjQzY3NnVVJnF1b3Q7LCZxdW90O2JyYW5kJnF1b3Q7OiZxdW90O0plc3NpZSBTLiBGb3JkJiMzOTtzIFRlYW0mcXVvdDt9PC9BdHRyaWI6RGF0YT4KICAgICA8QXR0cmliOkV4dElkPmNkNjQyNDQwLTE3N2EtNDVmNC05NTk5LTk1MTNhYTI5NDE0NjwvQXR0cmliOkV4dElkPgogICAgIDxBdHRyaWI6RmJJZD41MjUyNjU5MTQxNzk1ODA8L0F0dHJpYjpGYklkPgogICAgIDxBdHRyaWI6VG91Y2hUeXBlPjI8L0F0dHJpYjpUb3VjaFR5cGU+CiAgICA8L3JkZjpsaT4KICAgPC9yZGY6U2VxPgogIDwvQXR0cmliOkFkcz4KIDwvcmRmOkRlc2NyaXB0aW9uPgoKIDxyZGY6RGVzY3JpcHRpb24gcmRmOmFib3V0PScnCiAgeG1sbnM6ZGM9J2h0dHA6Ly9wdXJsLm9yZy9kYy9lbGVtZW50cy8xLjEvJz4KICA8ZGM6dGl0bGU+CiAgIDxyZGY6QWx0PgogICAgPHJkZjpsaSB4bWw6bGFuZz0neC1kZWZhdWx0Jz5Db3B5IG9mIEJ1Z0xlbnM1MTIgLSAxPC9yZGY6bGk+CiAgIDwvcmRmOkFsdD4KICA8L2RjOnRpdGxlPgogPC9yZGY6RGVzY3JpcHRpb24+CgogPHJkZjpEZXNjcmlwdGlvbiByZGY6YWJvdXQ9JycKICB4bWxuczpwZGY9J2h0dHA6Ly9ucy5hZG9iZS5jb20vcGRmLzEuMy8nPgogIDxwZGY6QXV0aG9yPklkZWFzIFRvIFRyYWRlPC9wZGY6QXV0aG9yPgogPC9yZGY6RGVzY3JpcHRpb24+CgogPHJkZjpEZXNjcmlwdGlvbiByZGY6YWJvdXQ9JycKICB4bWxuczp4bXA9J2h0dHA6Ly9ucy5hZG9iZS5jb20veGFwLzEuMC8nPgogIDx4bXA6Q3JlYXRvclRvb2w+Q2FudmEgZG9jPURBSFNZN2MzcVA0IHVzZXI9VUFFTGNDNjc2dVUgYnJhbmQ9SmVzc2llIFMuIEZvcmQmIzM5O3MgVGVhbTwveG1wOkNyZWF0b3JUb29sPgogPC9yZGY6RGVzY3JpcHRpb24+CjwvcmRmOlJERj4KPC94OnhtcG1ldGE+Cjw/eHBhY2tldCBlbmQ9J3InPz6JN6tIAAAgAElEQVR4nOydB3hTZfv/+//Zpq8itE1c5KS7iCBtTigOlL2XOHGwBEQBlSVDGUKZIkPZICqoICoCIoiKgAou9p7dLXvPJmmLPv/nOUnatE3SjJNzn5zcn+t6ruj1vsKT+5zk/p7vufM9ISEIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiAIgiDBztXkflHGpN46c81+NQtqvVbXdH/vhuaafdoYH3j1WdMDr71srvXq68ZavYeZavcaa679yjRT7Vfmmx7s9bm5Ts9VdP1sqtPzV3NKz3WmlB5fm5J7fGpOeXmWiX95sonvNsrMdxtEX1818t07mw1dO5oMXZob63Z5tDC1S7K5XueEm4+8dC9J6VYFugYIgiAIojjIvUOrFCS9UdeY+OYLBYlvjDYlvf65Men1v401+l0wJvUlpvv7EWMN+lqzLzHe34e+9iHGmq8R2vwJFQHEVOtVQgUAMdVm6xViepCtXsRUh732JOZk9s89CBUBxJT8Mn3tQUwp9FX/MjHpuxMz351QEUDMhm7EZOhKzHXZ6kLMqWx1JlQI0NeXSOFDndPN9V5ab37opZnmei++YX7khVamhzvFQ9cPQRAEQWQL0Q2+/WbcIN4YM7DTzbgBIwriBiw2xg/4wxjf/6wx/k1iTGDrDWJMtK6k1y2rRr/SdT8TAxVFgMkqAkwVRABddXpZF2v+bPUQliMRYLaKALMjESAIgZdK10MvCqvw4ReIma7CR144an70+bVFj3aaQV/7muo/19z4eKcY6LojCIIgiKTciBn8YIFuSO+C6MGLjTGDjxZEDyLG2EGkIGYgMcYNJAWxA+jrAFIQ159QEUAKyogA+ppoFQBJ/YipBnt1zwmwiQCjnRNgtjoBJuYEUBHglRNQ1+oE1BOcAPpKm/9DTAjQ5v8wFQMPP89EADE/Ql8ffZ6YH+1ECuuz9dyNosee21z42HMTzI8/15Y0aB8FfWwQBEEQRBTO3512503t0BYF3NB3C3RDfyrghlwp0L1FhBXN1mDLirGKgFgqAmJLRYDRKgJKnYA3rU7A66VOQJLFBRBEgOAClIoAkxMRUMYJeNDeBfDBCahXKgSYCLA5AeZSJ4CuCiKAUAFA17Ok8HG6HnvmSOFjT39a9PgzrxQ2eroW9PFDEARBELe4Gj0s8Ro3vNsN7u35N7jh+25yw8kNbhi5KawhhAoBupgAoP+sG0yMVhFgjGFCwBsn4A07J6CfRzMBjpwAEWcCHDgBLzh0AswVRQApbEDX40+TogZPXy5s8NSPhY2eGm1q+FRz0qTTndDHGEEQBEFCLlcf0fCqbtTwa7qRa65xI85d494h14X1Nm38bA0X1s0SEcAEwBDLKu8ExFidgBh3nIDKZwIcOQEymQkoEQGFjpwAQQg8Y11PUzFgXQ2fElZRoyf3FjXuOL+wSceu5gbtE6DPAQRBECQIYJb+5eqjulzRjf7uMjfadJUbTa5wI8k1uq5yI2jjH0HKi4DrggCwOAEFZZyAIcRodQIKRHUCRJoJqCP2TMCLlc0ECCLAXN/qBFABUNTAXgTQ5t+QCYEnqQigYqARfW38JCls/ER2YeOO7xc1fuIh6PMDQRAEURCX1GnVLnJjul3mxn5/mRtDLnPvCuuK0PxH08Y/ii6LCLgmCICKIuCGVQTYXACLEzDUsROg0JmAQm9mAso7AQ1tTgATAU9aRUBHKgI6kqIm9LXJE7lFTTpML2ra7hHo8wZBEAQJQC4nTIm4yI17+RI37oeLXBq5JKyxtPGPpa9MBLDFBAATAkwAjC4RAVcrEQHSzQTIKifA7V8HVDIT4MAJ6GhzAmwigBQ1fYK+dsgvatb+g+LmHepDn08IgiCIjLka817Uee34Xue5iT9e4MYTyxpHLgqrVARYhIBzJ+BqJU4A1EyAjHMCXM8E2DsBDRzOBFRwAoqsIqCoaQdS1KwDKWza/kRRs3Yzi5u2fRz6PEMQBEFkwAndB+qz1Sf1PqebvOEcN5Gc5yaRc9wE2vgn0H8eTxt/RRFw0c4JuOLACZDHTEDg5wSYvZ8JKO8ECCKgqFl7UtS8PSls1vZUUYu2s4ubt24Iff4hCIIgEsKa/mluSp+z3Hsb6SJnucnCOic0/0m08TMhYBEBrpyAy5U4ATgT4IecANe/DqjUCRBEgLDaUTHQjhQ3b3umqGWbucUt2zaGPi8RBEEQP3FGN7XxaW7qitPc++SMsKbQxj+Fvr5HGz8TAkwAMCEwsYwIcOYEXHLpBIyS4UyAInMC3J8JsImAphYnwCYCipq3JcUt2pLClm1OUCEwkjR54i7ocxVBEATxkZy4tP+d4Ka/dpKbtv8UN42c4qaS08IqKwIqOgETRXMC5DoToOCcAPedgOalIqCoBVttSFFLulq1/ryoZUse+vxFEARBPOR09emx+dyMGSd1My5TAUAb/3RCRQBt/BVFwGmh+Zd3AmwiQCkzAUGdE+ByJqC8E8BEQDETAS1bk+JWrbcVtmrVBfp8RhAEQSrhhG5WmxPchz/kcx+QE9Z1kptBl0UEWFwAT5wAnAlQUk5AZTMBFhfAXgQIbgAVAq3OFbduPZ60a3cf9DmOIAiC2JGvnfNCHjfrYD43i+RxH9LGP5OUioAZZUSAMyegdCZgslUIOJ8JcCUCMCcgQHICKpkJKOsEMCHQilARQF9bfkJatMDHGSMIgkCSq53TOZebcySXm00bP1uzaOOfaV0fCsuRCHDlBJypZCbgfCVOAOYEBF5OQKUzAVYnQHADWrciRWy1abnE1KpVPPRnAEEQJKjI5uZ2o+t4LjeX5HBzSK6wLCIgV2j+zp0AnAnAnADvZwLsnAAqAorbMDHQ4gtz69ZJ0J8JBEEQRZOlnd8zi5ufkc3No42frbnWZS8CZlmdgFl2TgDOBATaTIAccgKczQRYRIB1tWnJ3ABS1LbFl+Y2TWtCf0YQBEEURaZuwdOZ3MLjWdwCQgUAyRaWRQRkUwHgyAnIq8QJcH8mAHMCMCfAlRPQ0uIEUBFQ3FYQAotJx+b3Qn9mEARBApp0bhGfwX20LZP7iFABQBcTABVFgGMnYLYDJ8DzmQDMCcCcgIozAa3LzATYnIBiqwgobtuioLht83GkVasq0J8hBEGQgCJTuzg6XfvxlxncxyRDaP6L6OtC2vg/cioCnDkBOBOAOQESzwTYRAC51a7FmaJ2zXpDf54QBEFkz7G7Pq2arvvk/ePcJ6Z07hOSLgiARcKyuADeOAE4E6CEmQA55wQ4mgmwiQC2qAg4WNyueRvozxeCIIgsOaZb3PU4t/jcMe5T2vg/JccFAWATAb47AeLNBGBOAOYEeDAT0IaKgHZUBLRtTorbN/+ZtGoUDf1ZQxAEkQUZ0Z8lHtV+tuUYt4Qc4xbTxs/Wp9ZlLwJ8dQIwJwBzAqTLCSg3E2BZ7ZqzVVDcrukw6M8dgiAIKEe4z8cf4T4jR4XFBMAS+moRAc6cgPRKnIAsnAnAnAA55QS0KZ0JKHECqBAoatfsWFGHZg9DfwYRBEEk5TD3RbMj3Bc5dBEqAkh5EeBfJwBnApQwExBoOQFlnACrCChu34zc6tDsY/JUk0jozySCIIhfORS34r5D3LKvD3PLyGGh+S+lr5/Txv+FUxEg/5kAzAnAnAAvZwKEWwKCCLhQ1L7Jy9CfTwRBEL9wWLes80HuyyuHuC/JIUEALBWWxQWAcAIwJwBzAsByAuxnAgQnQFgdmm4i7ZrgEwcRBFEGe+OWRB7UfbXqALecNv7l5KAgAGwiwOYEfAHmBOBMAOYEQOUEVHACBCHQ9Mqtjk2fgf7cIgiC+MR+7qvmB7RfnznAfUUbP1vLrcteBEA7ATgToISZgEDOCbCfCbCspuTWE02X42wAgiABR07ckv/t034zdz/3DdnPfU0OCMsiAlw7AbaZAOciQP4zAZgTgDkBvs0ElIiADk3PFHdo2hz684wgCOIW+7QrDfu4b9P3cSvIPkEAVBQB8nQCMCcAcwJkkRNQxgmgAoC5AbNJkyb/g/5sIwiCOGUft/Ktvdy3tPF/S/ZSAbDfhQjwdiYAcwLkMBOAOQH+zgmwmwkQREBxhyZHSIdGNaA/4wiCIGX4867vq+7hVn+/h1tFG/9KYhMBlhVoTgDOBChhJkApOQHFZURA05u32jftCP15RxAEEdhdfXWtPbrvsndzq8keYTEBsIqI4wRgTgDmBGBOwK3SmQDmBJDiJ5p+AP25RxAkyNmlXdN5F7fGuJv7jliWTQTYnICVAewEYE4A5gTILCeg9HYAFQGNt2NmAIIgIOzkvv9oF/c9oQKANv419PU72viZCFhlJwLEcgIwJ0DeMwGYEyBhTkCJCLj1RJPzxU80bQz9XYAgSJCwS7s2Zge3ds9Obi3ZKQiAUhHg3AnAmQCcCcCcAPFnApgTILgBI6G/FxAEUTi7dOsf2c6tu7yTW0d2CAKgoggodQL8OROAOQGYE4A5AbdKnQAmAlbhTwURBPEL27Q/vbid+4E2frbWWZdjEVD5TMCKAHQCAjsn4Do3/AoVAafoyqAC4MBNbui2m9qhWwu4IbuoCDhCX3MLdG+dM+oG38CcgMDKCbBzAnaQtg3vhv6uQBBEQWzjfn53G7eebOd+JDYRsJ0KAPecAGlnAoIhJ+ASN+Ymbf57LuvGLL+iHTXmqnbUC5e1oxpcrf5u6sXqo2tdqT4q9sa9Q+85f3fanb4c9ytxgyILot/UmnWDk27qBicb4wY+cjNmQPOCuP79qACYYYrv/zMVAbmYEyCLnADBCSjq0Di38OlGtcT67CMIEsTQ5v/5P9xPZJuwmABYT3x3AnAmwM2ZgDwqAn65qB03m643qBBoTkWADvqccMTN+IEpVAx0MiW++a4x4fVlVATsMiX1uy7XmQBl5gRYnYAOTa4Wd2zcFPqcQBAkQNmVsDHiH27Dr39zP9PG/zP5hzZ/iwjw1gnAnACXOQHaSdnnuMlfnOMm9r0QPbFeTlyaIu7n0obPmWu80bIgqd84KgI2G2v0LcCcAP/mBFhnAthrD+jjjyBIgPGHdmPMX9wvx//mNtDGz9bP1mVxAcRzAoI3J+A0N2XPGe2U2VQIPH/23mn3QB9zKSmo2aeesWa/QVQErDLW7HMOcwL8kRNgEQHFTzaeBH28EQQJELbet6n2X9zGc1QAkL+FZREB4jkBQZkTYDzJTfvtNDd9wunqU1r7em9eaZhr9alhqvlqLyoCFhsfeDUDcwJEywmwOAEdmyyDPsYIgsicP6r/mvont+nKn9xG8pewyooAmwuAMwFuzQRcP6GdseyU9oMnoY9roGGs/VqMsVbvYXTtxJwAUXICmAhYA31cEQSRKX9W39TwD27zzT+4TbTxbyLOREBgzATA5ATk6WZdo69L87Hpi4YgBmq/OtRYu9cOzAnwKSeA3HqyySbo44kgiMzYyv3a/A/uV0IFAG38bG2yLldOgD9nAgIoJ0A352ouN4s2/Tn4lDY/Y0zprTPW7j2ECoHtspkJCKycAFLcsfFW0qpVFehjiSCIDNiq/fXJrdzvZKsgAH4rEQHSOQEBmBOgm3c1m5v7RZ523hPQxy9YYWLAXKfXEOODPbdhToBnMwFUDOwiTzWJhD6GCIIAsoXb0n0Lbf5bBAHwm7A8dwKCaiZgRTY2fdlhEQM9h5rq9MjDnAD3ZgLoOkiefiyofn2CIIiV37nfX9vCbSW/c1to499CRQATAJBOgDxzAqgIMGVxH81Pj5mfAH3MkMoxPtjzJVNyzx2YE1B5TkBxx8bp5JmG1aGPGYIgEvI790c3umjz30q2CGsL8d0JUFpOwMfnM7SLxuTFzI+CPl6I5xj1vRqYU17+HnMCKp0JOI5OAIIECb9ptz71G/cn+U0QAKUiQD5OAHROwMfHqQjoA32cEHEw1+6aRJv/R1QEmDAnwMlMQMcmh3AmAEEUzq+6P9v9yv1FfhUEQEURII4TELAzAX8c0y7Gn+8plBuGnnfT5j+eCoGLmBPg0AnYQZ5IvQP6OCEI4gc2V/+r0a/c32QzFQC/uRAB8nECJMsJWHks+tN60McHkQZSv9PttPm/buK7Z2JOQPlnBzT+jTRpoohnUCAIYmUjt+3RTdw/BZupAPhVWH8R/zsBss8J+P24dskD0McGgcPMd3uDCoGLmBNglxj4ROMN0McFQRCR2KTblrKJ23aDCgB69b+N2ERA4DgB4s4EHOKWZh3RLXsa+rgg8oCkvhZhNnSfjTkBZRIDV0IfFwRBfGRz9T2xm7gdFzZy2wkVAcLaLAgBKZ0AucwELLt+SLfsHehjgsiTwtQeD1AhsAlzAkqcgMXQxwRBEC/5Ub2t2i/czoxfuB208e8gGwUBwITAP2VEQOA4Ab7MBHy5ZP+9X+BPnZBKMad0e4IKgXTMCWhM/u3YeBj08UAQxAt+0e7cQgUAbfxsMQGwncA6ASA5AdsOcV/roY8FEniY+a5DzYau14I9J+DWE02fhT4WCIJ4wAZu99cbuF3kF2HtKBEBpU7ANlJ+JuDXgHEC3JkJWHHigParztDHAQlsrqe+dJfJ0PXjYM8JKOrYBH8lgyCBwAbt7rE/c7vJBmHZRICcnAD/zQTQV+M+3YpxOXFL8KdMiGgUGbrqzYaufwZxTsAF8lSTOOjjgCCICzZo973wE7eHNv49xJkIUOpMAH39ej+3Sgd9DBDlUli36/Omul1ygzQnIJ20b4Cx2AgiR9ZHH2j0E7eXNn629liXnJ0A0WYCLu/TftsKuv5IcEBSX7vDVLfrN0GaE/A3dP0RBCnHWu2hmB+5fVd/4vYRmwhw7gTscOAEVJwJCAQngL7+syt2FT7NDJEcU2qXlwtTu9wMtpwAuhZC1x5BEDvWcwcO/MjtJ2zZi4DAcAK8mwnYpVszBbruSHBjrte1pjm1y7Fgywm41bFJV+jaIwhC+YE78NGP3EGy3ioAfhQEgDtOQMDOBFygIqApdN0RhEGa9PgfFQGLgi0noLBjwxTo2iNIULNOe7jzeu4Qbf5MABwQliMREBhOQOUzAVQA/LHtnu/vha47gpSHDQia63a+ESw5AVQE5OIjhBEEiPW6A8k/6A6TH4TmbxEBrpyAnyuZCZB7TsAObu146JojiCtM/Itx5rov7QuenICm+OAgBJGajQm7ItZxh/LoogLAsso6ATYRoIiZgLPbtGsbQNccQdzFXLfz3KDJCejQZDR0vREkqFjHHd64ljZ8+kpKRYDFCfhBuA2gmJmAX3dp190FXW8E8RRz6ovtC+t1vhoMOQF0NYGuN4IEBd9zh961NP+yy7ETENAzAfOha40gvmBOfSHRXK/zCcXnBDzR9CLp0IyDrjeCKJq13JFHqQAga3WHiSACbK82J6DMTIC3TgB8TgBdI6BrjSBicPOhTvcV1ut8SPk5AU3/gq41giiWDffur0Kbf/73tNkLIoCzNP/ybkCgzwT8o9vQBbrWCCIm5PFeVc31Ov+u/JyApsOha40giuQ77tBH39Mr/DW0sbNXl05AYM4EFPyj3dQCus4I4i+oAFij9JyAwo7NMR8AQcTku+iDrdYIzf+wtfnbVqkTEOAzAZfo1T8PXWcE8Tfm1M7zFZ4TcBS6xgiiGH6IORD1ne7I+e9oo19j5wCssToAjp2AQw5mAmSaE6DdnPtX9OZE6DojiFQUpnZ+W9E5AU80w5huBBED2vjXsub/nc6yKnMCAmkmgAqAvVvv23o3dI0RRGoK63buouicgPbNHoOuMYIENLThd10tNP8jZLVNBDhwAgJ0JuD3Xdpdd0DXGEGgoAKghTm1c4EScwKK2jfNI61aVYGuMYIEJKu5o5pVusNXVtNmvlpX2vzLioDAnAmgryug6+szEXUSw9Qpj4bcVbMq9FaCC93tYRr9w+FVU2pC70QMih7qzBfWe+mSInMCOjSdBV1fBAlIaPNftppe+a/imACwOQDOnQCbAxAAOQGBG/ATyUeGqfXTVWrDtXCNgdgW/fd9qih+ImtM0FtUIqqo5GSVhh9F6/xPmbprDMZwDT8/5I5a1aH36AtmvnMN2vzzlZgTUNS+aSp0fREkoPhWd7TJKtb8acO2LUEE2NyAAJ0JoAIgcK/8q9S+jzahY/YNyOFS8ydoU5oXquZbQm85kAmNNDQKUxtm0JpmVlpzjeG0SpP8APSefcFcr2vNwnqdrygwJ+AAdG0RJKBYGX0ke6XQ+I+UNH93nQAZzwRshq6r11RNvYs29pNuNKJyYsBwgV25MucA+i0EBrrbw9X6wayhe1prldpwNSQiOQH6HfhCUb3OD1MBYFJaTkBR+2aDoGuLIAHBt9yR8d/SBr9SWKUioFQMOJgJcMMJgJwJoCJgz4Z7NwTsQJAqyvCOx82/jFXNX1ep+WmBblX7jYjkKFqfsbSJX/SlzuFRhtnQb8VXzA+91EaBOQFG8mSjaOjaIoisWaE9VnMFbeBMAAgiILqsCPDUCZBJTkDmJm67Brq2vhCu4c/61JjKugKfhFermwT9nmTBXQZtmJqfSQXSTTFqq9IYCkJCUgP+lyWFD3XpqsCcgB+h64ogsmaF7sjftuZfIgIqOAEBNRNwdqP2jxjouvpEREq8aM3fvllF8ZOg3xokVAgN8Udd2ewA9HsTg8LUl95RWk7ArXZNn4SuK4LIkq+jD/dcQa/4V7DGb31dKYiAw2VEwMoAmQnYpN12fUP0zjrQdfUVNoHuj0YliAC14YBKU7cW9HuUFI2eo81/i79qGh5laAv9FsWCCoC5zp8dEHg5AbfaNc8nnerfDl1XBJEV67S77vgm+sjlb3SWxr+inAvg8UyAHHICtNsaQNdVDELVhvp+a1YW29oUruYHQr9PKQjT8D3K/4TSD6LqWej3KSbm1M4rfJoJkFtOQPvmQe18IUgFvok+Oklo/tFHieXV3gkoNxPAeTcTIGVOwC/anR2hayoabEBN+L25/5qWpXHxgfsTSTegImeRv2vIVkgkHwf9XsWGioDNFWcCAjMnoLhtcxPp0IyDrimCyIKvoo9pv6aN+xtr87ctR07AygCYCdig3fkKdE3FhoX/SNG8wtUGRQ5K0avyr6Son0rDfwn9Xv0BSelWpbBe5z32MwGBnBNQ1K75EuiaIogs+Cr66JKvafO3FwGOnQDHMwGyygnQ7R4LXU//kFKF3a+XSARsZX8f9DsWC9qU10lSN43hVEiVOvdCv19/cf3h7hpzvS55zmcCAisnoLB9q4CfD0IQn1gWc6j2V0Lzp6ucCHDlBMgyJ0C75yfoevoV2ly8CgPy6krWsCuk6gMB/dNJJmJovf6U6Mr/ulKeDeAK2vAfNNfrbFJETkC75r9C1xNBQKHN//fltHGz5v+V9bVyJ0B+OQF0nfwtbq/y0+7USdXoFfpb4e7F0/ra1NLZ7+Sh37JXRPKRdP97pLjqV6kNY0LuTLkH+i1LhSn1pd62WwEBnxPQtmUr6HoiCAhfRh9tvZw1fqH5W16/jhbDCQCYCYje+xB0PaWGPQmQpfvRq9xsv4kANX8Q+n16g19/5ifEBPPzQiNSmkG/TyjMqV1WW0RAwOcEBOT5jSA+82X0kcNMACzX2USAp06APHIC6OsI6FpCExaRUlelMUyhV703xG54LCkP+v15gipK/7Z/Gj9t+lH849DvTw6Qx3tVNdftnCMIgEDPCWjXoid0PRFEUmjjf+lL2tTZWm5d9k7AV/6eCRAtJ2D/n9C1lBVRqRGWTHv+spjNL1RjaAH91twhLFJvENUB0fA32S8wlDzc5y1FD3XmzalMAHQmAZ0T0KblaehaIoik0MafYWn+x8iXOqsIsDZ/n2cCJMoJoK8Xv7/nIH4xOySlCnsKoHi3AgwX5d8EU6rQvWaI53zQxl+tthr6XckZc2rXoea6pbcCAjUnoKhti17QtUQQSaAN/5ll1qt/++XICfB0JkDKnAC6mkLXUu6wyXQ20S9KU1TzG6HfjytUan6xSM0/IywiORX6/QQK5rpdNllcgLIzAYGVE9AiF7qOCCIJS6OPHl5Gr/wtIuAYEc8JkC4nYL3u0PvQdQwkVBp+pDhOgP556PfiiDCN/mFxrvoNM0JC4v4H/X4CieupL91lTu16pkQEBGhOQGGbll2ha4kgfmVZzNEOS63N37bccgLklROwD7qOgQibWhdy/328OoZ+H46g+9okwm2O56DfR6BiTH2pgTm1CxFlJgAoJ4AKgXToOiKIX1kac3zPUqHxHyPCa4w/nAA/5gRwh69/d9/ROOg6BipiiABVlOEl6PdhD3v8LjZ/eEx1u0wURIDTmQD55wTcatOyE3QdEcQvLI050vILofFbm783TgB0ToD2MD7P20dEEAGycgFUan47Nn95YDJ02V7iBARgTgAVAYega4ggfuHz6KP/fEGv+L+gjXtpTKkIsBcDrpwAGeQEfARdQ6UQpjF09+leeaS+G/R7YIRG6pv61Pw1fNBnSIiJMaWLzly3y5UyIiDAcgJutW6NFxmIsvgs+kijz6NZ8y9dNifAm5kAqXMC6D+fXqfddQd0HZUEe/xvoLsAPl39qw1boPevREyGbq9QEUBEmwmQPCeg9W7oGiKIqHwWc2ytIADolf/ntGE7dQLYTIDOvvnLJicAJ3TFxvJcgXyvG2gU3w5y+6qoOine2/785ZAqte+D3L+SMRu67i0RAYGYE9C2ZWPoGiKIKCzWZkZ/Rhv550LzL0HRu9YAACAASURBVF3lnQApZgK8yQmgawd0DZUKe56AD010MeTeVWrDBB/ES3vIvSsdY2q3R8x1u5IyTkAA5QQUt2r1LXQNEUQU6NX/+5/FHCf2IqBSJ0BGOQHf6w6mQNdQydBG+qmX98+vQ+473NvUP7XhZ8h9BwsmQ9flDkVAgOQEkHbt0CFCAp8lMccuseZPhQBxxwmQWU7AEuj6KZ3wqvr7vb2SDlWntIHYsyoqpY7Xe440oL0rAQWpXaubDUwAlBMBAZITUNyy9TjoGiKITyyOOf7yEqH5Hye2V4+cANicgIJ12uN3QdcwGPB2IJC5BzD71Y/zzrUw4ICXhBQauo0xlRcBAZITUNyqzRno+iGIT1ABsGeJffOPcd8JgM4J+E53ZDh0/YIFb6+ooW4DeG3/471/yTEZup126AQEQE5AYatWL0DXD0G8Ykn08YeoACCLaSO3FwFeOQHS5wTkQ9cv2KDNfIc3TZXl8Eu6UY2e89L+xys6AIx8t05mQzdSwQkIhJyAVm22QtcPQbyCNv/PBAEgrLIiwNlMgGxyAqIPdYSuX7ChitK/7Z0A4N+QdJ8a/invrv4Ns6XcJ1KKie+6hYkAv8wE+DknoLB16weh64cgHrEsKaPap9bm/ylt4KI5ARLkBHzLHf4Fun5BSSQf590cAO/uoOb/CwmpfWdIlTr3hkQkJ4TcWatOeESdROH3+HfVrEr/9/9z5w9RRfGTvNknDv/BUVi3e4qJZwLAgRMg+5yA1vOh64cgHkGbf3cmAGyLOQA2N2AJcwNkOhMguADa4w9A1y9YUakN+70QAI7y0/8fa/KhmpTmYWp+YJhGv4D+/9aHa/hfwtSGLfQqfqdKrT+g0hh20X/fGq7mN6ru4n8MU+s/CY3ih4er9a3ZrxPonxNa/g+m/99fvNjjJf9XD3GF2dB9odkqAtyZCZBLTgAVAXjuIIHFp7HHf/ykjAAQ2QnwX07ATOjaBTO0Gc/w5uo6JER3O/3PbwtV84/RJj6LNuk/adPdRxv+Oc//PF5o2HQdpOuvsCj9wtuiktta/w4mUq55LgAMXwOXNui5mtw5ysx3v+7UCZB1TkCb1tD1QxC3mB9zIIo1f9uyFwGezgRInRPwJd07dP2CGfaoX6/mAGjTF67qNfwNr+7PV9bANQYT/bP3hEXqP/Dqz1DzQ6Fri7BZgO5pVAQQl06ALHMC2mEeCRIYfBxz/DXW+D8WGn86FQHH/OcEiJgTQF8/hq5dsBNerW6SB7Z6yfJH0xfz78X7//LgZp3e95r0TAB0J57PBMDlBBQ3bweaeokgbrMo9vivH9s5AOWdgIozATLJCdAeqwldO0QIBbribhOWsvH7sgdh+BCRBSa++8c2EeDJTAB0TsCtlu3xl0mIvPk4PvveRezqPzadWESA7dVeBBwDmQlwnRNw5Efo2iEWXA3ZCU1XA9v4PRUC9H87DF1TpJTCOt1qmfUvk0qdAJnlBBQ2a7ccunYI4pKPYtIHLKJNf5H1FoArJ8CbmQB/5QR8xR1uDl07xIKjp+zZGj/0VX9lIsDR/jz4mSIiEeaUl3+0FwF+nQkQLyfASOp3uh26dgjiFHrl//dHtIEvirWKgNhyDgD990+i/TwT4HlOwDHouiGlhEUkp3prtUMvR3tVafRPQ9cUKYs5uVcLU8rLxC0nQEY5AYXN2neCrh2COGSeNjP6I3r1/5HVAXDXCQDPCYg50h26dkhZwtWG/EBr/mVEgNWtYL9KgK4l4hhzystHyosAuecEFDdrvwq6bgjikAUx6cM/imUCwOIAOHYCHM0EwOUEUCFwDrpuiAPuTO4TaI2/wlIbyP9FpEyGLiXiGFNKz5fNKT2I206ATHICyOMdq0LXDkEqsDA2fc9C5gDE2lwAz5wAiJyA5TFHR0DXDSlLaERKM9r808EbuDhuwInbovjO0DVFHGNK7nHWkQiQc05AYfP2XaHrhiBlmKfLTLI1/4W0YVfuBMgiJ8CIwT/yIlSd0kalNuRBN25xF38uTK3vCV1bpCKFKT1GmpJp8/fECYDOCWja/gfouiFIGRbGZIxZyJq/bdk5Ab7PBPgnJ4CuudB1Q0q5TW14jl4x58A3bL+IgLPhkfr+0DVGynKt9itqc3LPAlNyD4ciQK45AaR1azV07RCkhAWxGRkLYizNf4FHTgBcTsAXscfioeuGWLgtMvkplYY/Bd+o/bfY8wXCovR9oWuNlMVYp8c8c0pP4rETAJkT0OSJV6DrhiAC8+OPpcxnjd/a/G0OQHknQIqZAPdzAo6sga4bYkFo/lGGi9ANWhoRoL9CRUAf6JojpZiTeyWYkpkA6EG8cgJAcgI6bISuG4IIzI/JmDw/NoPMj2EiIKOMCPBkJkDKnIClsUfaQ9cNCQkJrZpcn175K2Lgz20RoOFP3RbJPwVde6QUU3KvjUwEeOUEAOUE3GzS7j7ouiFICL3638ccACYCFpR3AvwyE+BzTgD+NlsORNaKtTyyF74pSy8CDJlhkXoD9CFALJjq9HrF4gL44ARInRPQ+Ilu0HVDgpx5dx+6c561+c+zOgC+OQES5ATojuFT/8CJ+x+9Ev4buhEDOwE7Q6rUxqs4GcCGAU0P9iTm5F7EVKeHd06AxDkB5sYdF0HXDQly5sYebzePNX+rCLA4AZYlh5kAh05AzHHM/QeGNr/voRuwHJZKzf9Fy3Eb9PFAQkLMdXqtM9VhAsBHJ0CinIDCxh2PQtcMCXLmxWW8N5c2cHsRwJwAMWYC/JQTcBm6ZsGOSqMfTRtfEXTzlcsK0/DzoY8JEhJiqt2ri7nOK4Q5AaZkixAQdyZA/JwA0vxpDXTdkCBmbmzGn3SRubH2IsC2Mio6AcA5AUujj86BrlkwExqpb0qbv8KCfnxb7OeBqqhkTAsEhtTsVdX0IBMA9i6AeDMBfskJaPwkPmgKgWFJXM7/7Jt/WRHgfCYAMidgWcyxx6HrJjZsmEylqVsLeh+VclfNquy+N3TDlefij4Wo60RDH6LKCK9WNykswlAPeh/+wvzgKystAsDiBPh3JkCEnIDGT34AXTMkSJkbn95ojtD47VdZESCnmQAqApTz4B91ii48yjCHNtSbJVeSGv5GmFo/nTVa6O05gu5vCXyjle+i9VkHfYycoYoyvBOuNlwos1+14dPwqvr7ofcmJsbavZ+zuAB0CfMAMpgJcJUT0OjJndA1Q4KUObGZo+bEZZA5tIHbBMA8+u/+mgkQISdgGnTNxCBMwz+k0hgKnDYSNb8tJKT2ndD7tOc2tf4Fuq8b0E1WzosKAGO4Wj8E+liVh55rrgc2o/QdoPcoFkQ3+HZTrd5G262AMjMBMs0JwKcDIiDQ5v8zcwBsy7kTUDoTAJkTsDT2SF3omvkKu+KiV15XK20oasMW6L2WcHuSjjb/I9ANNhAWPbb5IVXqpEAfMhv0uC13Z9+hakN96L2Khal27y9Nta0ugB9nAsTKCTA3froldM2QIGR2bIaJOQCzmQCIsxcBns0ESJQTkAVdLzGgX8hL3G4oUbws0g7D1fwi6MYaSIteca+FPmYMlVr/oAf73gy9X7EoeOCVJ6gIIMbapQLALMlMgJc5AQ2fGg9dMyTI+DA2oy5r/LblnhMANxNAXwP/QxKVGuFRM1EbtkJvOaxayiP0qjYocv5FEwBq/pocooJVGv5LT/YdEpGcAL1nsTDV6n2diYAyToBcZgLK5QRQEfAbdL2QIGNWXNbAWaz5x2WSWVYHoNQJSC/rBMggJ2CxLv0R6Jr5Cpv297SZhFRNvQtyz+zKELqhBuKiImAvLV8o5LFTaQxGj/atoFkAc63eK6gIIM6cAJnlBJig64UEGTNjM1bOsjZ/z50AyXMCFPEBCa+aUtPTRhKm5l+F2i9tYp3oVaTTYUVcLgXAv+Fq/WCoYxceZWjr6Z5DI1KaQe1XbApq9X7DVOtVYhMBUswE+JITUPzY04qZwUACgJlxGZeoCCAlIoC+zq7MCQDLCTj+C3S9ROGumlU9biRgPy1LvYNeQe6GbqSBvfhjIXfVqg5x9Lya21DQTwILH3gt2fgAEwCvEmMFESDDnICGzwyHrhkSJMxIyLp/ZmwmmUmbfhkR4MQNAJ8JiE4fBV0zsaBN4VdPv5hZM5Z6n6GalBEqteEWfBOtfOnrP0O2/LmrZG3esp2sXf8bWb5iPVm05Fsyc95SkjZ5PunRdxRp2Ko7uTuuoWR7C43UgwS9eDy3oeZzIPbpT0wPvHbdZBUBDp0AucwECCLgWdlmSCAK48PYjN72zb+8E+B8JgAoJyDmeAPomokFs4W9aCT9Jd1ktdpqlSZwfvbHmrqnXL5yjfyzYz+ZNX8pea7bYHJPvH9EgYo11og6iVIePtr8n/V0n2Fqwwwp9ygFxpqvfUdFADGWEwFOZwIAcwKKHn/2OnS9kCDhw9isuVQEWB0A106ADHICFHH/v4SIlHjPm4jhInv8rlRbDI9MGUAbF3hj96cAcMT+g8fJnIVfkiZte4i6vzA1P1OqY8eg4u2Yp3sMjeSbSLlHKTDe33ewqeZrxJEIkGNOgKlRp3jomiFBwAdxGRs+pM2+VAS46wRInxOwODZdcT+RUWkMRz0WARp+pDS7090eaPf+xRIA9uSdOE0mTVtEahrai7BH/ljIHdLMAoRp+B4en1tqwzUp9iY1BUmv1TXV7EOM5USA0YUTAJkTYH7suVbQNUOCgA/iMrMEASCIgEwRnQC/zASMg66X2NCr62meCwBDAXuQi//3JkT+FkI3dWgBYM9f2/aSzr2Ge70/Ws//wu/ih/n72IVUqXOvN5kNLC/A73sDwnR/n+tMBNicADnPBFAB8Dp0vZAg4INYS/O3vXruBEiXE7A49phifppkg01be9lIDvt5IPD/0WbwF3RD93Q1aNnNrwLARmZ2Puk/dBKJ4B71/Nhp+D0hkXykH48dm/z/05v6sUc8+3NfkJju77veeD8TABWdALnlBJjrP4dPBkT8C/sFwAes+dscgPJOQJy4MwG+5gSwRxZD18wf0Cu1VV6KgG/8tafbopLbBuIDf/ztAJTnzNkLpGe/0R4eN8Mtf2Y60D9/glfnk8aw2197kgPGGn2HG+/vS2wiAHImwI2cAPwlAOJfZsRmtZthFQCeOgEAOQF/QdfLX7Bnsnvf9Pj5/tiTKkr/HXQzF1sAZI9NJ39xG8juBzeSgy1/Jxnd/yb5b+8m5+cdJabDl30SAtt27if1Gr3g9j6pAPiDlvk2Pxy3t72un4LS/xxhTOr3KBUBtPGXigBnMwHwOQHPHYWuF6JwpsdlDWQCoEQElHcD3JwJkCIngK7J0PXyJ+Fqw8/efnGrNPwaMfei0tSt5c30uByWKwGQNTaDCoCN5B/uZ7Kd+4Hs4taQPdwqsp/7hhzklpNj+hXk9MCt5MYP2eQ/Y7FXQuDz5d8T7v6mbuyVPxeqrvOYmMeNiUGvzyE1f0jMvcgVU42+JuYCmO6vKALkNhMAXStE4cyIz5wzPdYiACwiIMtjJ0CynIDoo62h6+VPQqNSGvrS+FRqw9/sAUOi7EVteEsYVpNBQ/d0uZoByBybSf7gNpO/uV/INu5HspNbR3Zzq8k+7ltygPuKHOaWkSPcZ+Q49ynJTPyEnHtjIzFuzvFYBFy6fJV0fP7NSvcaFqWfLcbxYjAR6Nv5o39BrL3ImYIafX8x3d+PVOYEyCEnwPToi3HQ9UIUzLS4zJ+m0yY+Pc5eBDiaCYDPCViQmHkPdL38Dbun72MDPB0WZejn2y6SwlUaw9/Qjdzb5coByBybRbZyv5E/XbgAh7kvyDFuMUnnPiZZ3AKSw80lJ+osJFcnbCH/nr3hkRCYNnOx66ar0e9i0/o+nTNRfBf6Z2X61vwN//h2zgQOxhqvv2+s0Y8IIkBwAeQxE+AoJ8D86PMtoOuFKJjpcVmZluafRWyvFZ2ADC+dAHFzAqBrJQnqpGrhav6kz41QbcgPZ4mBVWrf5+kWWAgM+y04dCP3drlyADLGZpMt3O9UAGwWZgG2cz+SHdxaspv7juwVXICvySFuGTnKfU6Oc5+QTO4jks3NI3ncbJLPfUBOcdPIlddWk6Id+W6LgL+37yPxD7ZyJgBMqgjDcx6fJxHJUWyIkB4nnxMaVRr+ekhU7RiP9xCgFCT1622q8ToxJllFgJszARA5AeZHX/BRzCOIC6YJV/+W5u/MCfBmJkDsnAAqBnZB10oq2FPYRG2Kav6PcMHSN9R25++nDWEJdBP3lwBIH5tDfuf+EFwA2yzADjsXYF8ZF2BJGRcgn5tJTnLTyWnufXKOm0SuvrSM/Hviilsi4PyFy+Shxo4HBFVqfr1bJ0ZEnUTW9Ol/s0nMejEHwacTNsAwJfVrbEyiAqBGv9LlxAmQwUyA4iKZEZkwNSGrxrT4LGIvAgQnwG8zAT7kBMRkfA1dLymhX/Qf+qM50mZzWaUxrKVNfkSoxtAiLCI5VXjqm5BMV/vOEI2eo//bQegm7j8BkEt+5f4kW7gtdrMA6+1mAVaS/XazAOncpyRDcAHmk1xuNjnBfUhOcVPJWe49cp6bQC4lTiSm+X+4JQIKCkyk7dN9HBwTQ75FnKXewRyb8Gp8jbCIlLrs9/hUuA2x/ESUP++n82EF9LkuNbTRc8akNywOgOAE9HXLCYDJCXhhLXS9EIVCG33baXFMAJQVAe7NBEicExCbPgG6XlIjhr3r6QrT6M2BlPvvqQA4PjaPbOb+Jr9zW8u4AJZZgO/tZgG+pAKgdBYg0+oC5AkuwAyrCzCZXODGk8vcGHKjzVzy3yn33ICX+4x00Ij1JoBanWK3EqDPcwiMiazx25bFBZDbTICQE/Dwi0ega4UolKnxmf2ZAzCVNm6HTkCZmQDYnICFMce7Q9dLctR1osN9HO7ydFHRAd7AfV2uhgCPjc0nm7h/yG/cX27MAiy1mwVYRLLKzQKcEVyAieQil0aucO+Saw+MJbd+POiWCBj33vyydddILbr4c1R0PAh9ikNhTHxjv0UEeO4ESJ0TAF0rRKFMjc+ePbXEAXDsBMxw4ARA5AQsis0U9ffSAcOdKfewyF+JmgIJ9Kt/tlw5AEfHniAbuR1WF+APBy6Ao18EuJ4FYC7AJW4MucqNIte5t0nhOysJMRdVKgLenTCnVABIWXe1IT8kko+DPrUhMSa8sZKKACIsmxNQbiZALjkBJkPnWOh6IQrk/bisH6faOQAOnYB4f84EuJ8TMDsp427oeoERyUfSBrHd342BNSHlC4CTZAO3k2zitjmYBXCdC1A6CzDLbhZgChUBE6gASCOXudFUAIwgN7hhxPTELEKuGSsVAX0GjJO09izcKeQugxb6lIbGmNB/ChUBVAC8SUpvB4g8EyBSToDpoRebQ9cLUSDvx2dlUBFAplqXKycANCcgJv0GdK3gSalCr9w+8bcAgG7e/hYAR8aeogJgN9nIbacCoHQW4E+HswArnOYClJ0FmFQyC2BzAQq4IcTUfAohF65XKgKe6TLIWn9/N3/D2pCqqXdBn8lyoCD+zVeMCbT5syU4ATKeCUh9sS90vRAFMiU+8wYVAUQQAZU5AYA5AQtiju+ErpVcYJP79Mv8lJ+uDsGbt78FwOGxp8lP3F7yC7fLg1kA17kAFWYBuHfITW44KdANJqYG48h/+RcrFQFN2/X0mwCjf+4lVZS+K/S5KydM8QMbURFgEQBlnAD7mQB55ASY6nVOg64XokBszb9EBHjpBEiQE/AVdK1khRAWJL4boBQHwNUQ4OGxZ8iP3H7ys+ACOJoF+MnrXIDyswDMBSiIHkSMqSPJf5lnXAqAq9dukMTktqIfAyrqvmNzJNCnrNwoiH5Ta4zvT4xlRIDrmQDAnIBp0PVCFEaa9vQdU4Tmn02m2IsAd5wAqXMCotPHQ9dLjojpBliu/pUhAFw5AIeoAPiBO0AFwF5hFmCzw1kAH3IBrLMA16yzAMbot0hBzABienQU+e/sVZciYMfug6IJAMtVf3AF/HhKQRwTAP1J5U4AcE5AaucF0LVCFMa0xMx7prDmTxv8FJGcAH/lBCyIyegGXS85Exap7yak/fnUMOAbt3QC4JDgAmwo4wKImwtwlRtJBYDVBYgZRFizMbUYR8i1ApciYNqsJb41fo1hd1iUoa8Q6oS4xBg3YJ/RKgJKnQD5zQQU1u2yFLpWiMJ4LyYv4b041vxtDoAXToBEOQFzY9JbQtcrEAivVjcpTM1/QJv5RS+uGMEbtxQC4CAVAGupAFjPHbSbBdjmxSxA2VyA0y5nAd4ixtiBwpWm+dn3K/2JYBsHaYGumz5/nQrAj8IiDPWgz8FAgoqyn6kIIGI7AeLnBHT+DrpWiMKYFJ+d8h5t+hYRkFWm+XviBEiREzA/LuNR6HoFGmGalEdoUxhKm8M62tyvoACwcEAQAIdLXADnswDi5QIUcEMtswC02bCmUjTwY5cC4PSZ80QT+7irhn+THttf6OvI0EhDI+hzLVAxxg74tiB2gOW4VHACKp8JkCwnwNBlI3StEIUxJTHzMZsD4JMTIEFOwILozDrQ9Qp0WLY8bR79aaP/VqUx7KINJIs9F8DW/INHAJwla2jzX0dFwHphFmCfJLkAzAUoiB1IG0t/4Yry1vLfXYqAOQu/ZLdlrtLjlEMb/R661jBBF6bRPwx9LimFgpiBS4xxA4lNBLh2AkBzAoLmUc2IRNCr/1aCAyCsrDIiwD8zAd7nBCyIOxoHXS8lo9Lov4Bu2lIJgP1jz5A1usPkeyoCys4CuMoFcOQCeJ4LYIwZbLnSZFeV9Orxv6OVPlI4BfrcUDLG2IFzBFEWWyoC5DkT0PUAdK0QhfFeYu7Tk2kDZwLA9iruTICIOQHcUQ10vRTM/9Gry23QTVs6AXCWrKZX/99TEVBxFsD/uQCs2bDmwq4kTc1GEHLT5EoA7IA+OZRMQfSgycbYQaQghh4Tt50AkJyAbOhaIQpjcnx2t8ms+du7ACLMBPgjJwC6VoomIjmBCoB06KYtlQDYxwSA7gj5jjvs9iyA6LkA8QOEq0p2D7no3S8qcwGegz5FlEpB9OCR7BcaRvYrjUqdALicABPf/Tx0rRCFMTkhq98kqwCwdwJ8ngnwQ04AdK2UTGhUSkOVmr8B3bQlEwBpZ8lK2vi/0x22zALoDoPkAghNhV1BPtCH/Hc0z5UAOAh9jigVo+6tAey2jCDKfHIC/J0T0M0IXStEYdDmP4wJgBIRYHMAys8EwOcEXIaulZIJi9K/Bt2wpRQAe8eeJd/qjpBVTABYbwNA5QLYZgHML0yuzAXoAH2eKJGb0YN7FkQzATBYOCaCCJDpTAB0rRCFMTEhZ9xEqwCYRBt7eSdA/JkAr3MC8qFrpWTCNPx86IYtpQDYk3aWrBAEwBERZgGWOs0FcGcWoECYBegnXCneWv2nKwGAz8LwA0burU6CI0MFgJROgDc5AeSRLtWg64UoiAnx2dMnlQgAeydA3JkAEXICDkPXSsmEa/gN0A1bSgGwe+xZ8k30kRIXwJNZAH/lArBZAFPjYZW5AC2gzxWlcVM3uI3w80yrCCiIsToBIs0EiJkTUJDatTp0vRAFMSkhZ6HNAZhIG7YjJ0AeOQEZ26FrpVxq3ylkAsigaUsmANLOkq9p8/+WioCVTADQfy6bC7AXJBeAzQJU4gJgGpzIGLVDGhh1QwRHpsBnJ8DPOQF8jxrQ9UIUxIT47GVMANhWRSfAyUyAxDkBs2MzN0PXSrEo8BcAlQmAXVQAfBV9lHyjYwKgdBbAs1wA2yzAChFzAfoQc9vRlbkAVaFPGSVxkxvGCzMZTIzZOwEynAko0Hc3QNcLURAT43PWTBCaf06JAJB2JsDtnIA10LVSKqHq5PoqNX8VumFLKwDOkeU6KgCoCBBvFsC3XIACay4Au0L899e9rgRAb+hzRklcjR6WKNyO4ZgAsDgB4s4EiJcTYErp0RC6XoiCGB+f/QMTABOcuAD+mgnwPCcgcxV0rZSKKorvDN2spRYAO9POki9p87e5AGwWwLNcgJ/EzwWwzgKwK8XCPrNcCYBfoc8ZJWHUvh1zUxAAQ4hDJ0DkmQBfcgKoEMAZEEQ8JsTnfCM0/4ScCiKgdCZADjkBWRuga6VUQiNT0qCbtfQC4BxZSpv/crosswBHrbMA8skFqCQd8F7o80Yp3Kg+vFYBPQY3BQFgEQLizQSImxNgTO5VH7peiIIYH5fzKRUBxOYC2IsAj2YC/J0TEJv5F3StlEqYWr8QullLLQB2CALgWAUXQE65ALdWuhwGxNsAIlEQPeShm4IAGEosTsBQx06ADGYCCpN7JEPXC1EQ4+NzZo1njT8hh4x35gTIIydgP3StlIpKw68O1yjnKYDuCYDz5HPa+JdREcBmAb52axZgmxezAGVzAU67nAV4q8wsgLnXTFcC4Avo80Yp3OCGN2X1vyGIAHsnwF8zAT7kBKT0joeuF6Ig0uKzJ1ERIDR/Z06APHICMrKga6VUwtWGLdDNWmoBsC3tHPk85lipCyAMBNpmAeSTC0DMRc7eQi70eaMUrmvffuKGIACGWwXAMCLlTIAnOQE3DD3vhq4XoiDGJeSMGEcb+HirAzDB5gC4nAkAyQk4B10rZZJSRWlPAXRPAJwnS2jz/4KKgGXW2wBsFmCFzlkuwD6QXIB/tx935QJooc8eJXBN+85L7DbMdUEAWJwA/80E+JYTQOoPvh26XoiCoM2//zih+duWcycAMifgg9iMm9C1UiRVat+nUvN7oZu11ALgHyYAYo6Tz6OPuZwF8CwXwJEL4FsuQPGcH1wJgC7Qp48SuK4b8Sqr/Q1hWUSAXGcCoGuFKIzxCbm90qwOgGsnAD4nALpWSiS8qv5+JYYAuSMAPqVX/58JIqB0FkBOuQCseRS+7PLngNOgzx8lQOs++DqtfXkRIN1MgHs5AXRdg64VojBo839+nND86bK+ymEmwJET19CBbwAAIABJREFUMK/2oTuh66U0wiKSU6kAOA3drKUWAH8LAuA4WUJFgGUW4KiPuQA/i58LEE8bSepwVwIAszFE4Jp2xJhrggAoKwKgZgJc5AScgq4VojDSEnLbpVmbP3MCxlXqBMDlBEyNy7kPul5KIzRK30Cl5i9DN2vJBcC48+RjKgAWMxFgnQWokAvAySMXgNxwmgewD/r8UQJXtSOnshmM8iJAmpkA938dQEXAcehaIQqDNv1Gaaz5J5Q6AO46AZLnBCRmJkHXS2mEalKaUwFwE7pZSy0A/ko7TxbR5v+J4AJUPgsAmQvw74E8Z2/DCH3+KAFa8/nXBAFQUQTIaSbA+MBru6FrhSiMtKTcumPjLQLA3glwNBMAnRPwYVw6D10vMVBF8k/Spjs1XM3/Eq7hf4dcKrX+AN3Lf9DNWnIBMO48+UgQAOnk0+iKswDu5QK4Owuw1GkugDuzALe+3+n0fcTWavmXdOeLYXOYmp9Jz5dOISE6xUyjX+FGfXGNCq+rlYgAGeQE/A5dK0RhpCVk3T+WNvXyIkBuMwHMAfgwJvNx6Hr5RJXa91m/SMGbo23RL3PwPUAIgD+pAFgYmy64AJ8KtwKOOc0FWAWcC1A862en74N/7Fmg88ZwILwar4hH017Vjlp9VRAAI4krJwA6J8D4QJ8foGuFKIy06HytpfnnVhAB3s8E+CcnYEZs1rPQ9fKW0EhDY/rFeQa6KaIAsAmAC2QBvfpfREVA+VmAZWVmAZzlAuyVLBegcPS3Tt8He49g546Gv06FwHPQny1fucqN/psuckUQABYnAG4mwGVOwNfQtUIUxtsJWRGCA2BbTpwAOeQE0H9/G7pe3kK/KL+GbogoAEr5gwqA+bT5L4xhAiC9ZBbgMwezACu9zgWwzQKs8CkXoPCt5U7fR+unXoOts5r/A/qz5StXuHfPXaECgNX8qlUEyHEmwHR/n0+ga4UokDHxrPmXOgDuzgRInRMwLTZzEXStvEEVlZwM3QxdCwBligBXAmArFQDzmACgy9UsgBxyAcx9PnP6Pp7pMgi8zuFRfHvoz5i3XEpKq3ZZuPp/l65RZUSAfGYCSnICZkLXC1EgYxJyTGPsXQDZzgRkBuRz0MOiDH3Bv6SdCQCFNn93BMDc2AyLC2A3CyBeLsBPouUCmLt97PR9dH9tBHidVRrDFOjPmLdc4dL4y7T5XxYEwGhi7wTIbSbAVKPvROh6IQpkTHxOzpiEXFLWCRBzJkC0nIA86Fp5Q7jaINvH7Sr5FkDDVt2dNs4t4y+QObTxz6MiwNksQIVcAB1MLoDx+YVO30ffgePA60zP75+hP2PeQuv8HBNbV+gq6wTIZSbAzglI7PsmdL0QBfJuQu4m5gDYlkMnQCY5AdC18gZ0AGCWKweACYDZtPnPpY3fNgsg11wAY/clTt9Hj76jwOscyA7ARe2Yty9zY4VaO3MC5DITUJDYry10vRAFMjohZyFzAN4VBIB7TgBUTsD0uJwHoOvlKWHqlEehv6Sdfnkr2AFwJQB+pwJgFhUAc+IyyLwYu1mAWF9yAbZ5MQtQNhfgtINZAGNf50OAz3UbDF5nVZThRejPmLdc0qV9fEkQAGOF2y6XHTgBcpkJMCf0UcTPLhGZMToxdxhr/u+WiAAXTgDwTMDUhKwO0PXygv+jX5SboL+oUQCU8hsVADOpoLS4ABVnAVzlAqyWOBfAOGS10/fR9uk+0OfP4ZCQ1DugP2DeQkXWr+x2yyVBALh2AqBnAqBrhSiUUYm5T7PmPzre4gB44gRInRNAhcBA6Hp5hRAChDkA8hEAF9kjpsksek7NEQSA81mAZdbbAGwWYIXOWS7APr/lAhSMWe/0fbA5B7BzR2MoUKkNtaE/Wr5wkRuXf1EQAGnkop0TILeZAFPSm9nQtUIUysj47JTRQuO3NH/2WulMAFBOwPuxmXOg6+U1UakR4Wr+IzlF7warAPh1/AXhCZMzaeOfHWfnApTLBahsFsCzXABHLkDluQCm2Vudvg/D488BNX/+y5A7alWH/kj5ygVuHG3844hNBNhuB8htJqAg4c2N0LVCFMpg3YnbmQAYbW3+oxNcOQGwOQHT4rJ+hK6XzzAhEMW3o1+iI2kDTgNdGv1S6EYNIwAuCuFSH9JVMgtQJheA3QqQRy5A4dpDTt9HrXodp0p3vhjepefL0yF3Gu6G/giJwcXqE2pdpALLmQhw7ATA5ASYEt5cAF0vRMFQAXDGIgIcOQG58pkJiM9Kh66VkgjVpDSjX+5F0M1aagGwWRAAWRYXwMUsgHi5AD97nQtQvP+0s7dxA/r8CWQucBM6XBAEgHMRIKOZgKHQ9UIUzOiEvD9G0QZexgmQbCbAs5wA6FopidCqdR6jAqAAullDCICp1qdMfhCbaZ0F8DAXgJMmF+C/62Znb2Mn9PkTyFzgJg6iIoCcpwLAkRMgp5mAgrg3n4KuF6JgRsXnfTaKNvVRVhfA45kACXMCpiRkJUPXSymERaTUDVcbLkA3a6kFwEZBAFgSJiu6ABmyyQU48+Asp++Bshz6/AlkznMTP2OhSxeE5b0TIMVMwM2EN/E7D/EfoxJzRwvNP5GJgLJOgM0BkEtOwPuxWa9D10sphFerm6RS89nQzRpCALDzieVLuJ4F8CUXwN1ZgKVOcwEuPv+NKwEwDvr8CWTOcZOy2IyFTQScr0QEQOYEQNcKUTgjE3NetDkArpwAWeQExGXhlY9YVKlzr0rDH4Ju1lILgF+YAGBiUnjSZOWzAK5yAVb5MRfg+od/uxIAaAt7yfm4qfex+YpzggCwiIDzlTgBgDkBp6HrhSicdxLyHxrJGn+itfk7cALkkxOQeQq6XspBd7tKY9gN3aylFwCXhPPrfWu+hGUWwP1cgNJZAGe5AHtFyQUw/3PSlQBQQ589gcoZbtLzZwUBYBMBk4TcBTnOBBhjBmyFrheicN6JyYtiAmBkORfA65kAP+cETI/PjoWumVIIV/N/QjdrqQXAhvEXhXPsPWvI1HTbLADLBYh1ngvwmYNZgJVe5wLYZgFWOMwFyE1Y4Kr5H4Y+bwKZs9rJs89ykwlb56xCwP52gJxmAuhaAl0vJAigzf/KyMQ8UqkTII+cgK7Q9VIKKo1hFXSzllwATLgknGfvWWdL7GcBmAhgLoA7swD+zAU4+7LzBEDKQujzJpA5y03Zy3IWztFlcQIml7kd4MoJAMgJGAVdLyQIGJGQt8PmAnjmBEifE0C/tPELUCTC1HrZPq7YXwLg5/GXhHNukvW8cncWQLxcgJ8qzQW4sSbDlQDoDH3eBCrn70678ww3RYhbPisIAHsnYKJoToBYMwHG6MEB+7AlJIAYkZD7FXMARjAB4I4TAJgT8F5CFlqgIhEalTICullLLgAmXLL8KsV6PrFfl9hmAT70NhdAJ14uQEaNz8l/pluuBEAU9HkTqJzWTW1zhnufnBaa/xRS1gmQ5UxAPeiaIUHAOwl5b9s3f1FnAvyQEzCZO6mBrpkSUEWlvAjdrKUWAD9RATDOet5NsjpLjnMB0ktmAaTMBTjdf4ur5r8e+pwJZE5zUyexlMUzwnLmBMhnJoDEpf0PumZIEDAiKbf+CDsHwF0nACwnID67I3TNlECYJuURlYa/Ct2wpRQAP064LJyP7PxzNgtQkgsQYzcLEOtLLsA2t2cBTPsuuhIAOP/iA6e072+hIoCUFwFnBAHgeiZA6pwAo27IP9D1QoKIdxJyTTYRMMILJ0DKnAC6pkHXSxFEpMSr1IYj0A1bWgFwSTgv7V0AsXIBVvuYC5D11EZXzd9E153Qp0wgwx60dEoQAGVFwJlKZgIgcgKoAHgful5IEPFOYu5v71ibv6dOgNQ5AZPislEdi0LqHSoNvx26YUspANZPuEzetZ6P7LybRF99yQX4yjoLsELnLBdgn9u5ANc3nnIlAL6GPlsCmVPaGY+dpALgtAMRIM+ZgLc6QNcMCSKoABj/Dm327yTklREBos8EiJQTkBaXg/fHRECl5tdDN2zJBQATpdbZlJJZAEe5AHHOcwEqmwXwLBdgDTncYIOr5s9oBH2uBDIntNPePsVNJxYXwLETIKeZgPN3v45uDyIdw+PzWr5NvxgtIsBLJ0DanACcAxCBMDU/E7phSykAfqACYJQgVHPdnwUokwvAbgWInwtwbfNZV83/L+jzJNA5pZux5aQgAKYTZ05A6UwAeE7AAeh6IUHG8JrHqr5Nm/zbCXkVRMCIxFwvnQA/5gTEZX0JXTMlEKZO6Q3dsKUUAOusAqDEBSj3iwDpcwF+Jse776js6r8t9HkSyGTfM/PeE9wM4SmLNhHguRMgaU7APOiaIUEIbf473xFEgI9OgAQzAZPjs40f6E7cDl2zQCe06oOPq9T8TeimLaUAGGEVrGMS7GYBHOQCfOBtLgDnWS5A4SmTq+Z/CPocCXTytDMGnOA+IDYRcKISJwB6JuCG9m0MAEKkhzb+DwQXoIwI8PNMgA85AZMTsp6BrlnAE2mIVWn4DOimLZUAWMsEgPU8duYCOM4FsAwEip0LkPd+ZmVX/89CnyKBzglu5l/5ggCwLN+cAP/PBNyMG3YfdM2QIGRoYu7T9s3fVyfA3zkBdH0DXTMlQAXAX9BNWzoBcEU4r9n5O8p6XrLzb4LHswC+5AJYZgF2NqnU+v8b+twIdE5pZ0TncR/Sxj+TlIqAsrcDKp8JkDAnQDciG7pmSJAy4oGTmuE2B6DECXA0EyCbnAC8DSACYWr9J9BNWyoB8P2Ey8J5/Y71XH3Xeh76IxdglYtcgN8StxFjtkvrn1ET+twIdHK5mUPyhebP1ofCciQCXDkBEucEfA5dMySIGZ6Ud2R4QtnmL+eZgIlxOS9A1ywQCK+aUjMsytBXpea/VWkMu8LVfBb958usYarUbPHgjVsSATDxChlmPa9HWM/XMrkA8b7lApTOAjjLBbDMApxd6zLxj0ybuZgdl6v0OOWoNPweutbQfx6oikpOhj6XAok83ewduULzn0WcOQGymgnQjXgFumZIEDM8Me8j5gJUdAIkmgnwNCcgIWc1dM1kiTpFR6/se9Fm/wVtHCcra5rBIgDWTLhChlrP7xHCbQDrLEC8G7kAsc5zAT5zMAuw0kkuwMGBOS6b/4lTZ0kE96iL98ifp8frm7Ao/Wvh1fga0KeaXMnUzovO5WbTxj9LWPnCsjkB8pwJuM6NuB+6bkgQMzQpr+sw6xdkqRMgzkyAv3IC3q95rCp03eQCvWp8Llxt2Opp0wwaATDxChkinN/5DmcBXOUCMBHAXAB3ZgGc5QL82T6T/Gv6z6UAaNT6Zc+OncawO0zDvwx97smNHN2cd3K5OcQiAthy7QTIICfgEnTNkCBnSHx2rM0BcOwEyC8ngF6xBfdDUiL5SFWU4R3aDE572zSDRQB8N+EKeYs2/6HW89nVLMB7HswCuJMLsLlhBim6+q/L5j8i7UOv3zcVfxfpGh9yZ8o90KekHMjh5u7NEQSAvQgo7wR4PhPgx5yAldA1Q5CQYYl5p1jjH2a9UgqAmYB10DWDgN3XD1fzi+gVoNHXphk0AmDiFTJYEAD5wvldMgtQLhdgooNcgA+9zQWgV/8/pR4npjPFLpv/L7/+LdpxUGn4L9nTHqHPUSgydfOSsrm5tPHPJeVFgGxnAnSjB0LXDUFChiXlfzmsnAsANhPgZk5AsN0GoI1imtiNUykioGGr7k6b7CoqAAYl5QsuwDAmbq2zAJ7nAqSXzAJUlgvwfcpxciOz0GXzzztxmtwd11D0Y0D/vCUhIbqg+6VMNjfv3RxuHm3+c63LXgTIcybgavWRdaHrhiAhQxNyOw+zXiENL3kVfyZAzJwA+toTum6SoNFz9EvdL0/wo1eN4M1bjOXKAWACYCA9p9+iIsDbWYCSXIAYu1mAWMezAD80yCQFJ4pcNv/rN24Sw+PP+U2ACY98DrJhwSzdgsPZggCYR5w5AeLNBIiQE6Abcwq6ZggiMFh34vah1lsAlTsBsskJ2A9dN38TqjG0oE3ikr8ap1IcAFcCYCUVAAOSTpBBifllZgFG+CEX4MfW2aTwyi2XzZ/RtF1PS/39KMDon31TFcV3hj6HpSA7emGjLG4+bfxsWUSAYyfANhMAnxNARcBM6LohSAlDk/K+tYiAfOF308PtxYBMZwLGJWQ1h66bvwjT8G/4u3EyAaCSQQP3rwC4SvpTATCQLmEWICnfdS5Agne5ABs65ZFbRtfT/oyXeg4rrb0EAowKgfehz2V/k8EtWJfFLSA2EZBViRMgh5kA+voodN0QpIRhCbnPDrVeIbnnBMgiJ+An6Lr5g7BIfTepmqcSXABXAuBbKgDepM1fcAHosrkAFXIBEtzIBYhznAuw670LlTZ+xjtjSyf+LXWXpvb070qDPqf9RRa36P5MbiHJFARAqQhw7QSAzwTkQ9cNQcrAbgMMScwzlooA/88EiJITEJ+tqPhUlVr/gpTNUwkCwNUQIBMAb9DGL7gATmcBcj2bBbDeBvhcn0lO/HbTreY/adoi2Lqr+aHQ57Y/yNAt+iSDCoAs7iOnIsD/MwEe5gRo06ZA1w1BKjA0KW8pa/6eOQGwOQFUAHwGXTexUGn0z0jdPMOi9AVUdPwH3cR9Wa4cgBVUALxe42SpC1BuFqA0F8DxLwKczQJsGniGGC9Ufr+f0X/opArNP0ytvyH9seZfhz7HxSTjvsV3Z3CLaOP/yLo8dQJgcgLOc2k8dO0QpAJDE3LbD7VeIZVxAsrMBMgvJ2Ci7gQHXTtfUWmSH/DHl75KbbgWrjb8TF/HhKr1rcIiDPXCq+rvD7mjVvWQkNp3htxpuFul4Q9DN3F/CYBvqADoSxv/G1QE9LfeBnAnF2CSg1yAD2IzyeIGueTUNqNbjZ/xbNdBFY+Jhj8eXq1uUkhI6h0hVWrfxyb2wyJS6oZGpDRTRfHDVRrDWhby449ahUalNIQ+18Uig/t4El0kQ2j+i4i3ToCUMwEXdOMzoOuGIE6hzf/6EGvzl+VMgKOcgIScgB90YvGuojV9+mfRJjNSFVUnxZ2/O0zDz4du4n4VALT5v04bf+ksgHe5AH9OvUSKK4n1tVFQYCItnnjF2fFZ5dY5oTbUpuLtLZVaxMc3q/mckJCUKr6drfCc0K24PZ375Hq6IAAWEd+cAAlnAnTj0qBrhyBOGZKU97HgADhyAmSaE0Cv2K4HcjAQuzr3venzN1jTD4mqHePp3x+mTnk0XMOfg27k/hAAX1MB8FrSSdLPKgJczwKU5gJMsJsF2DD6Arma7zrVz57M7HxS55GnnBwnvUkVyT/p8UnCnAK1frAozoCa/8jjv19mpOsWDzjOfULShcVEgO9OgBQ5Aed17yVB1w5BnPJWQl5z5gDYljgzARLkBCTkDIaunTewq3QRvtA3WCx9r/k/Ua8yJV6uhgC/YgKgximrC+DOLIDlPJtaN49snHyJ3HTzPr+NFat/JlHR9Z3ulT3qNyQiOcrrI0X/W+GJj77WLcrQ1ofzBZzj3Ken6CJlRYCvToDfcwIUn12CKAAqAi4NsTkAlc4EyCMnYHxCzknounkD/TI/6v0XOX9erLCXMPbseTUfkMOArhyAryZdI71p8+/DRAAVAGwW4E16DjvKBRjzYB5ZMfgCSf/N/Xv8NoxGE+k3aHyle6V1/lCM4xUaqW9Khd8JH86dcyHqpGpi7EVqjmg/efE4t5gcowIgvYII+Ji+unYCoHICznOTRkDXDkEq5a2k/Llv2bkAsp4JKDMLkBtQyWdhGv2bXn+Bqw25LCZYrL2woTRhOE0GDd3T5coBWD7xKhUAp8irtPGXdQHyhVmA2Z3OknXvXSGHfjGSYrN79/fLwx7q80DdDu4cswthGv4hsY5ZSLXaal9mR+h/+55oe5GQo9zig8eoADgurE+J+E6Af2YCLmknRkPXDkEqZUhCXoO3hEGpPOLSCZBfTkBAWWz0Ci5bDs3fBr06XQ7dzEUXAJOukV5UAAxrcIZ8+PIF8u2kq+TPb26S7D2uH9bjDqfPnCedew13e59U8P0q9jELiUqN8FYEUMF3XfglQgBxjPu86VFuCb36Z8siApw5AfKZCaAiQDd5O3TtEMRt3krMP/OW9T5pqQsg1kyAH3MCAiQe2Nvf/NMv+wLLT8jEJzQipbk/nz3gr+XqFoC/mDV/KYnUOb/X76DZmsMiU7r747iFVE29i/4dZ7ys3wC/7MlPHOE++/Eo9xkpLwL84wSImhMQkDNKSJAyOCl/OrtHOsQdJ0BeOQHboGvnDrQh7PBKAKj1z/tzX+Ea/nfohi5XAcDu8y/8dAWpoW/n+XGjV+n+vNoOjdI38Kp+av6Ev/YkNoeilz10lPuCHBEEQEUR4C8nQIyZgHP3TLoXun4I4jaDE/LrvWX9vXR5J0DWMwHMBYjLeRm6fq4IVRvqe/dlbVjo773dptE/o1LzkqfUyVkAXL5yjbw342NSPamJV/tTqQ23wiP9f6VNj9tYL/f3nL/3JgZHuC/2HxEEwOdORYAsZwK0U7ZA1w5BPGZwYt4RJgIGW383DT0T4EFOwBk55wKwRu7Fl/RFiQJcblNp+G3QTd2T5WoGwBc2/b6NvPL6u6Sa9hGf9keP3QE2sCfBsQuhf1+Gx/vT8Ouk2JsvHOaW9T0sNP+l5DAVAEddiADZzQToprwKXT8E8ZhBSfn9Spu/WE6AVDkB2dOh6+cM+qV7yuNGIuHDXMI0fA92zxq6sUMIgD37jpB3J8wh8Q+2EmVv7KeVKrX+XamOnSpK39WbfUq1P2/YG7ck8hC39MphofkvJRYXAMIJ8Dwn4LR26vXT2rSAGrREEIHXtKfvGJyUf80mArybCQDMCUjMlF3qlioqOdmLK0h69R/3P+l2WftOlcawC7qxu7t8uQWw78AxMnvBMvJct8Hk7riGou+NCqmD/vjFhivCvXABQtUpbaTcoycc5JbNO8R9SQ5xy6gAYMsiACxOQMWZgKOVOAHS5gRMle2FCIJUyqDEEzMHl7kNEFAzAb9A16889ArtbY8biZofKPU+b1PzvenV603o5u7O0td/hmz5c1fJ2rxlO1m7/jeyfMV6smjJt2TmvKVk/JQF5M0hk4RGzwSDN4N8Hjd/teFWqIRX/za8eqR0lGG21Pt0h4O65SkHueXkoCAAbCIA2glwfybgJPe+DrqGCOI1/ZPyE1ls6mBrcpqcZgLcyQkYl5Tjee66HwlXG7Z6+uUcEqK7HWCr/0f3ugW6uQfyYr/0kOref3lY6JBH+5XprwEO6r7acYAKgEMVRIDNCVjq1AmQwUzAWuj6IYjP0Ob/k0UEuHYCZJkTkJCTB12/EtRJ1TxuJGrDj1DbDY1IbhHIDwkCbv4F7H481LFTqfnFHu+bPSZaRuzXfv3iAe4r2vjZWk7k5wS4zgk4pZ3eErqGCOIzAxJOtBtkfYBKeScgEHIC0uKzR0PXkMGe++7pl3JYlP41yD2r1IavoZtpQC61AfSnX+GRho6e7jk0IqUZ5J7t2aVdd8c+7pvTB7iviU0EuHYCnM8EgOQE6D7Igq4hgogGbf75pSIg8GYCRsbm+vK0PFEIizToPf1SDqn6gAZyzypN3VoqjSETvKEG0KJX/ydDI5MbQR43y7EzFHi09yi+HfSebeznvplEF9kvCIBSESBPJ8DBTID2wzega4ggojE46eRg9hx1Z06AHGYCXOYEJOZ8A11Dj28BqPk/oLfMUGn076nU/L/QjTVQVpha/wn0MWN46t6EqOvI4mE1B2JWJuznVpB9ggCoKALcmwmAywmgIqDgtPYj/Okfohxer33+zkFJ+VcGJVqeouY/J8B/OQFp8dnwV2VqfonbV5J+jv11n9pqJkagG2sgLHp8D4b8LyUe+ogxQtX8Yx7sfRP0fm3s41au3ScIAOciQJ5OgNUN0M2cCl1DBBEdevWfxhwAV06AnHMC6Gv2tHvPSpGm5xQ2aEWvzK5W+oWsNuRD7rM87PnztLnlQDdYOS/2ICX2EzzoY2WPSmPY6c7eQ6P4x6H3ytijXf3iXu5b2vi/JXupAPDeCYDLCTitnX4XdB0RRHQGxeVEDkw6cWOg1QHwrxPgt5mAL6HryJ4J7/L+rJrPZvfeofdZHtrcxtMmVwTdaOW65GL9lyHSEEsF5z6Xe4/Sd4DeJmPvfd/F7eFWFezlVhKbCLCswHEC8rhZM6HriCB+gwqA92wOgNxnApzlBIyRw8OC1Ck62jCmqzSlYTv0n2/Q9T57xjv09pwQGohPC5Ri0eO2PaTq/bK98lNFGd6h4u1ymX2zZ1JU42tA783GHm71XrrIHkEArCLiOAES5wTEfgg+bIwgfmPI/afvoiLAKLgA1ubvrhMgl5yAMfG5N9MSsmTzm+ewSL1Bjlf8jrDslU+HbrhyWuzWSGg1fWvoY+MOrOGHRRjqQe+jPLu51R/s5r4juwUBwBYTACuFFThOwLwF0HVEEL8zICn/g4F2DoC4MwGS5QQchK5joBIWWac/FQFG6MYrh0Wbf7EqUj8G+pgEMjt1a9rt5taQXVQA7BFEwCo7ESCWE+D/nIAs7cwY6FoiiN8ZVCu3OhUBRBABwqttJiCwcgLS4nNlmX8eCISp+Y/xp4FC3j9YUqMS2BG3/r5d3PdXdlEBsFtY3xHHToC8ZwKyuLmLoWuJIJIxMOnkvAGJVhEQIDMBjnIC6Gt76FoGKuFqPqifFcCemMienAh9HAKZndzaP3Zy39Orf7YsIqDUCbCJAH/MBIibE5Cpmye7J48iiN/om3j2ngFJJ0z2ToCnMwGyyAmIz7k8KjFTFgEoAUdEcpRKow+YxwaLe+WvPxpSrS5+6fvADm7d6B3cWrJTWGVFgHMnYKWdCyATJ0C34FPoWiKI5PRPzJ/Amr8nToBMcwK2QdcyUFHdaait0vBBFRVMRc+Z0Mg6TaBrH8js1K17eDu3jjb+dcSZCIDLfjYjAAAgAElEQVSaCfA0JyDjvtl3Q9cTQSRnaMrZKgOSTlwawESAw5mAgMoJSIOuZ6ASWtVQXxVV7idmCl30yv+GKpJ/CrrmgczeuO8it3PrT+zgfqDNf511eeoEyGUmYOEE6HoiCBj9k072629t/oE2E1A+J0AOUcGBSqi6TkuVhj8N3aD92/z5q2FqfS/oWgcapFP92wvbNq9d3LFJm1sdG796qv7gY5n8FHKk9lyyP/EL4r4T4M+ZAK9+HXAZM/+RoKd/0onjFhfAsrydCQDPCYjPvTg6KT8Rup6BSmiEvhVtkiegG7VfltpwISzS0B26xoFCUZN29Yqbtx1X1LL13uLWrUhx2xakuF1zUtyhCaEigNx6qiG59fTj5Naz9cm/nR4lV9t0InkPj6SC4HMvZwIgnICP+0HXGUHAGZCU/6T9bQD/zgT4PScgb2R89r3QNQ1U2ANoqAjIBm/YYl75a/RnblOnPAtdW7lD6ne6vbDhMyMLGzx5sqjxk6SwSQdS1Lw9KWrRhhS3ak2KWrekIoAKgfZNya0nmpDijo2oCGhIip95jNx6rj651ekR8u+LD///9s48TIrqXsP5Q81mvBGSm2Sq1+keQFwYl7gkeo25MZF7YzSJGhNzTQRFmQEEBRQVGfZ9HZBNkB3ZBQERMCiKICiKzMZsPSu4S6LMDGiec885dU7Vqep1Nqq753ufp56SJCpTPZP6+C3vIV/+riepvHJk0swERKkElDn9vAFIGvoHa/epVYDU9gRUHR3ateR7Tj/TVOXc717cg4aAIqdf3G3y8u90efU5/5F9s9PPNNlp+umfc5qu+dOJ09feSU7/7I/k9PW/J2f+63Zy5he/I2duYkHgf8iZm28hZ379a/LVLTeLasBNNATcSL6+TVYDWBC4lvz7rqtpELiKnLrtFlLWY2JSzgSUZCy8zelnDkDSkBusv4LNArCXf6rOBKiegBGZVa87/UxTmm92D57XOfuw0y/w1v3JP7voGxd0v9rpR5nMNPS4V2vK/r/DTVf+lTRd9Wdy+uq7SdM1LATcQU7//A/kzA2/J6f/i4WAW8mZX7JqAAsCv6Eh4NfkTE8aAv73l3pb4LYbyVe3X0++/oNoC9x1Lfn6Tz8l//7zVeTTX99DDnvWJY0n4Jj27H6nnzsASUe/rJol/S1VAGslINU8AcMDoc1OP9NU55udshekmjaY6307Z9PP/jJHj45Odhq7PXBj4yW9Pm267O+ksce9pOlyGgKu/Atp+umfSdPVfyJmNeAP5PQNt5MzNyrVANEWMKoB/3sT+Yq1BW5jbQEWBPRqwNe8GvBTcur2X5OCrEVJ4Qkocj97idPPHoCko0+X4z+gAeDz/oEacvZmAtrdE5B8R7ymGOd+P/vv9IVa7/SLPZHr3M7ZH5zzg+whTj+zZKexS98nGrr2IY3dH6BXL9J06X2k8bK/0RBwL2m8/B7SdBULAnfTEPAn0nQtqwaItgCbDbiRVQNYEOhJQ4BoC/RkQeCX5OtbWRD4L2NI8N93sCBwDfn3n64mZ+68jpT3mODoTAC9T3P62QOQtPQL1vbuz9sA0SsBKecJ8Fc96fRzTXnOv+Qi+ifrfU6/4GP/yb/H0XM7X3aN048q2Tnl7zeqIZBLGrL6koYuD5LGbiwI3E8aL+lFGi/9O2kyqgH38LYAqwY0XWu2BVg14PSNalugJw0BelvgK9kWuJW1BVgQEG2BO1hbgAWBn5LQVSOcmQlwLTlR8MO1UD8DEAs2ENhfzAKk8kyA6gnI81f/1ennmg6ce2GPPvRlW+b0y95ydcquOu/C7KH0t3eO088n2WnwPHLnKc/DpME3gNAgQBqCLAg8RBq7PkgautEQcHFvGgTuI3pb4P9I0xV6W+A0bwvcRU5fp7cFzvC2wG1iSPB/zbbAb35DztzyK6Mt8PXvWFvgBtEW0FcGWVsgdGXeWfcEFLue+4PTzx+ApOfhrvVd+4kqQHglIHU9AXmB0C1OP9v0oPv553XKnnRe5+w6h1/8H3+z0+XzvnH+5VC5JsCX2pDsL7XB5JTrUXLKPYg0eGkQ8PcnDQEWBPqSxi4P0RAgqgEXs2rAfTQEsLYACwKiLcBnA1gQMKsBrC1w5hdmNYC3BaQ7QFQD+MogawuIagBbGVRDQHt7Agozlu1w+vkDkDLQF/8EIwSc1ZmAdvUENOb5KzEV3lZ8/yLvOZ16TGXT9mf3aOHscv044x4XO/0IUomT2hNl/9KGkS+0IeQUDwKPkAbPQHLKO4A0ZLIgkEMaZVvgIhYEepMm3hagISBbbQvcTU5fo7YF9JVBsy3wP+Srm3saK4N8W+C3LAjcyNsCfFtArAyGrhx5FmYCljcc0Va4nH7+AKQMg1y136YBoCZ6JSBlPQGfP+Wv7Or0800rvtet87mdL/sb/dP4XhoGTrZLf79z9pfs5MJzL8zO/cZ3LvqJ019yqvFJxsj+n2lPk8+1p8g/tSfIv7THyJc8COjVAN4W8LMgwKoBOXpboBsLAkpbgFUDspW2wNUsCIhqwM9YNYCtDIpqwE1yZZC1BVgQYNUA0x3A2wJiZTB0xch2nQkocC1/zOnnD0DK0S9Q25O9+M0QkNozAYon4MPhwarLnX6+6ch5F1566XmdLpt0XufL93+zRS2CbPV+nL74D5574eX553S65GdOf22pSrVn/IUfu8Z89rE2knyq5ZHPtOHkpPYkDQKPky94EBhMGnhbYCBp8D2szwawIUHWFujK2gIPGG2BpsvuEyuDLAjI2QC9LdB0nboyqJoEe8Y0CbKVwdAVo9prJqDE6ecPQMqSG6xd0c8SAtLEE+Cv+vLpQNVNTj/ftOb8y394zg+yf0HDwAR6bWGh4LxO2UfoS72A/nUxbx107sHuhfQ/P0rvB+h9+7mds2ec0yn75m98t/uPnf4S0oHjGRNnntDGkw+1seQjbTT5hAcBvRpwklcDHhdtARoCXIN4W4ANCfJqQCBH3xboyqoBD/C2AKsG8JXBbNUdoLcFrCZBsTIYyyQo2gJsSDB0+ag29wQc+cnyK5x+/gCkLP2Dn17QL1B73BIC0sgTkBcI3e30M+54XPkdPrj3/W6+b5x/2X9C2NN+1LqmfbtWm0rqtcnkuDaBfMCDwBjysTaKBoERRG8LsGrAMKUt8AhpYG0Br2wLsE2BHGNlsEG2BfjK4N9II2sLiJVBwyR4XWST4FfSJGgMCf63xSSohoDWzgQczViZ5/TzByDloS/+X8gA0LyZgNTwBAz3V/Vz+hkD0B6EMmbeVq3NJDXaNFKnTaEhYBI5wYMAqwaMEdUAFgSe4m0BvRowlAaBR/mQ4ClZDZBtAVENMNoCbEiwjUyCXwt3QCh7dBvMBDz/vtPPHoC0oV9W7axc8eJPl5mApyxnB4TGO/2MAWhrKrRnFldqs0m1Note02kIYEFgMg0BE+k1TrQFRtEQoLcFTvIgwDYFlLYAXxkcSE755Mpgjr4yyEyCrC1wsdUkyFYGT0uT4DVsNkCaBG/X2wK/UEyCN8uVQWES5EOC1hDQgpmAxiMZazHoC0Bb8Xdf6Fv0xV8evxKQup6Ap/2hJU4/ZwDaklJt/icV2jxSqT1DQlo+0asBLAjobQG9GjCOVwM+5kFghDIkOExUAwYb1QC+MsjdAbFMgn+zmARPG9WASCbB/1FMgjdbTIKhHmNa5glwrRng9HMHIO3oG6i+sl9WHcm1h4D08QSwSsDLbAXS6WcNQGsp+dEyv3763UJSrs0nFdpcGgLm0GsWDQEzSa02jYaAKfSaSEPABF4N+FgbTS+2KTDCWBn8J58NGMqrAQ3uR4g0CbIhwUaLSZBVA+43TYLZkU2CTWxl8Hq5Mvg7cjqaSfC3N1lCQEIzAa61rzr93AFIW3KCtSPUKkAaegLY9dawbnWdnX7WALSGgowVP2cefHYK3jHtWVLGg4CsBuhtAWs1YKKtGqCvDH5uVAPEkKBcGTRMgrmGSbBRMQk2RTQJ3h3RJHj6F9ZzBfjKoDAJJlYJoAHAte6fb3s3wBEBQHtCQ8DbshKQTjMBiieA3cueDJS7nX7WALSUI9rqO5gMhznxi3kQWExKeRBg1QAWBOaQKt4WmEFqeRCQQ4JsU2CcsjLIqgHDxcqg3hbQTYKD4poEGxWTYGNck6BYGbSZBFlbIHTZ2PgzAT9Zd4/TzxyAtCfXf9ybG6z7ormVgJTyBOgh4HieL9TN6ecNQEs44lo/gE3FH+VinBXciV/MqwGLaBCQbQG9GlDFqwEsCMiVwYnKyiALAnkkpknQa7YFuEmQVQP4kKBcGWRtAcUkKIYEm64RBwz9XG0LiGrAfysmwZ6/soSAsEpAxoaVTj9vADoMOcH6W/ksgOMzAe3rCXg6UPXFcH/lXU4/bwCaw1bP+xfu03aW6kNya/hq3FFeDVjOj8Y12wILaBCYqwwJzhIrgywITLK1BaKbBPmQYLNNgvdYTIKnr5OnDNpNgrcYJsGqyyLNBGzEyh8AZ5ucrLoxubYqQDp6Atg1wh9ampdx/DtOP3MA4vFSxnvXv6S9e/xV7XXxktQH5Y7wILBaHJLDqgFLRFtgoWgLzBVtgVmiLTDN1haIZxIcLM4VYCuDdpOgXBmMYxK8TjUJsiBgmgS/EtWA0KXj1ErAybcztnicfuYAdEhyg3V71EpAOs0EPGWdCWBBoHy4v7KH088cgGhs194ftV17j7xEr1e0N8lB7UVyiL4oD/MgsJ6vyh0RqtwCXg1YqrQFFtjaAjNtbYF4JsGhpknQM8hcGczMJY12k+AldpPgX60mwZ/FNgmGLh3PQ8DhjBd+5fQzB6DDktutrnNuVm1d4pWAFPYEGL6Aqkedfu4AqLyccdS9TXt/P73Idu0IYSFgl3aIHNC2k7e0bTQEbNFfmNpGPjUvqwGyLWBWA/S2gKwGSHeArAbUW0yCo0VbYIStLWB1B9hNgmxlsNEwCeorg00tMAmeuHLoVqefOwAdHuYHyJWzAI7PBLSvJ4CHAL/uC8jrcuwHTj97AF7MeP/2ba6jJ7dpR+mL/yjZxgPAEbJDe4e8qe2i10s0BGzn1YC3eRDYxKfmWTXgfR4EVtEQwNoCbFOABYFFfGWwjG8KsCAwW7QFTJPgcW4SHE9DgG4SZEOCqknQaAu4xAFDqkkw0Nc0CXZnQcBqEmy8/B5jSPD0tWxbQDEJ3igOGBImwTO/6fmA088fgA5P36y6h3KD1pd/GnsC5PUBThQETrHHF/rWixkFC7ZqBYRd2/jFAsD7RgjYq+0hb/AQ8DI5wIPANhEEzGqAHgTYbIAcElxqqQaUGyuDsxWTIJsNaJ5JkLUFLO6AqCbBey0mQVYNaIpqEuTuAIQAAJyGBoDF9kpAOs0EDLfPBPBKQBUZ4a+c7PSzBx2LLZ7Ci7doR0te1ArJiyIAbOUvf3Z/36gEvKIdECHgFbJP20n28yDAqgFbySFtMx+kO8yrAeuIvjK42rYyuFisDC4wTIJVNpPgcWES/ECYBD8RJsHPbCbBL20mQb4tYDEJ3m8MCXKTYI/IJkHWFtC3BRSTIEIAAM5DQ8DOllYCUs8TIDYE+L3y7aeCNQGnnz9Ifza7Cvpt0Qob2YtfvSJVAl7SDhO2DfCa9ip5XfsHDQK7yZs8CKjVgM18n96sBujuALMaoA8JttQkeNJiEhwsTIKDwkyCzB3QoJgEG8NMgurKoNUkqLsDfotTPQFwksGXffDdnGBNkRECHJ8JaGdPgKUSEDqVF6h6yunPAKQn+p/6C9/YTF/wW1yFZAt78cu7rATQX8tKwDZRCdit7Sd7tDdoEHiN7OVBgFUDWFtgh2gLbLUNCaorg601CY4SK4OqSXBIAibBB7hJsEkxCbK2wOmYJsHf0RBw60CnPycAOjT9g3WunGDtidbPBKSOJ0BWAkbozoDKpwNVv3f6cwDpwdrMiv94QSuYs5m+3Ddr8qIhQNNf/lviVAJ2aId5CPiHto8GAVYNYEHgH0pbgAWBbUpbYJOtLdAck+A0m0lwrFgZjGMSZG0Bv2ISzBLnClyktAV6KCZB1ha4Wj9umFcD2AFDNxgHDKESAICT9O1aexkNAQ3pPBMQ5gkwKwEkj/5nef7Qq1AJg9bwgrsoZ5NW+OkL9OVPQwDZrNxjVgJsMwE7tbfJLu0AeYUHgTdEW2CPaAvssrUFttjaAs0xCarHDSduEmyQBww1yyT4F4tJsOk6ZWUQIQAAZ6Ev/9/SEECaVwlIfU/ACGs1gIWBGRPon+Kc/jxA6rAho+DnG12FBfTlTza59EsPAYUkWiUg1kwA2wh4mYaAndpBspsHgTeVtsAeW1tgu9IWsJsEV9lMgouUtsBcW1uguSbBR422QEOYSdBsC8Q0CV6rmARvuB0hAAAnyQnWDeIhoMN5AmQlQL+PzAx9NNJfiUllEJMN2hHXRq1wzUZXEdnIX/7yTi9NhgCzErAlaiWgIGwmgMmBXtYO0+sQ2cWDAJsNYG2BvUZbYJ+2m14vG22BQ8Ik+I4wCR7hQcA0CRbzILC4jUyCj9lMgnpb4FQm2xSIZRI0VwbDTYIIAQA4Sk5W3YzmVwJS3xMQoRJARvpD743yha5x+jMBycd6V/HTG1yFp+hF2MVDAL/rL/9EKwGxZgJYJeAl7V0aAt7hpkBrNWCvrRrwsjEkeNA2JPieZUhQtgVUd4BaDZgpDhiS1QBpEhxjHDf8Ga8GJG4SNNoCbEiQrwxGNwme+fkfEQIAcBIaAp6LVAlIp5mA6J4AsxIgZgPIyMyqFWO9VT9x+nMBzrPeVfDHDe6i0Hr+4i8i68XLf4MmQkAClYDmzATo64FH+HCgPhvwFvcFvKLtU1YGWRDQVwZZW+At3hawmgTfbYZJsNpmEjzBg8A4wyT4qaUtwDYFlLaAWzEJiiHBxi7qAUOKSZC1Bdgpg1eZbYGm6+5ACADAaejLf31rKgGp7AmwVwJ4CPCHGuhfz80LlAed/mzA2Wedu+judVrR2+voy30df/HrL38WAjYod6MKoFYCtJbPBMhrOw8CejVgJ68GvCWqAftENUB3B+zjQcA0CR6ymQSPCJOgea6AvjJ4zGYSDB8SbJ5J8JRcGYxrEhTuAKMtoFcDmq5DCADAUXKyal+2hADHZwLOqicgQiWA3StZGHhhRGbF9U5/PqB9WfvDgvPXaEWD1rqKqtayF7+7iKylL3AjBNBfr9fUl3/ilQBZAUjEEyBDgZwN2MGDwNuiLcA2Bd4UK4N7m20SPGqsDC5RTILzDZNgyLIyyA4Y0k2CHwqT4MfCJPi5zSR4ymYSZG2BRtUkyKsB90c3CV5zFzlz3Z0IAQA4xd99oW/RF/6etpkJSFFPgL0SoM8GiHvlW/S60+nPCbQtq90lGc97iiatcRefXENf4uxaK651yrU+YiWgfWYCXhT//VajLfCeaAscEm0B3R2QuElwg2ISXMnbAi0xCX5oMwl+bjEJyrbAwDCTIDtgyHQHRDIJ/oU0sSFBhAAAnKNPxvHv5GTVHUz3mYB4noBIlYBRegggo/yhSnrvn0efldOfF2g5az0F3Ve7ipY97y4mz7MXP73zl79xFyFA3NfzIFAYFgLaayZgiwgLL4rKgLUtcFBpC8QzCb4oVgalSXBtG5kE9SFBq0lwaAImwT6kga8MirZANjtlUG4L3M2GBBECAHCKgb7Q92kAKIAnIFolIMRCAL0qPxudGRqX5wv92OnPDCTOKlfJLavcxbtWu4rJav7yp5ctBMSqBDR7JqAVnoAt4n+7xWgLHBVtgcOiLXAwiklwt2IS3N5GJsGpNpPgGOWAoRgmQa/NJMiqAV0Vk+ClNpMgrwYgBADgGLnd6jrnZtW9C09AhJkAWQnI5CGAjGb3zIrnxgWruzv9uYHorHSV9F7pLiqgL3+ySrz8V9EXN3v5rxb3+JUA20xAKyoBiXoCNovwIP93elvgiGgLvGNrC+grg2ZbQF8ZbJlJcKHNJDhLrAw2zyTIhwSbbRLkbQGEAACcon+w7AIaAN6GJ0CEgMyolQAymt5H83vlwTGZFY/kuWsynP78AH3payU3LXcVz1/pLv6EXkReq8S1mr/8RSXA3RaVgPaZCdgs/v7wasARfqqg7g6QJsF9vC3wms0kuL/ZJkF9SNBqEpzVKpMg3xbwWc8VMFYG7SZBvRqAEACAU/ATBLNq96b7TEDzPAG2mQC1EkDvYzL1MDAms/J1es/NC5T/p9OfY0diubf4Z8tcxbOWe0pOLKcv8hXuEnqxF3+JePnTu0uEAJcMAc2tBESeCWhPTwD7320Uf7+cDXiRbwoctZgEd9tMgnstbQG2KSAPGNJNgoeFSZANCZptgeW2tkBrTYJDI5gEmTsglzTGNAnytgBCAABOQgPAdngC4s4EqJUAPQSY1y76697jPdUXOv1ZpiNLPMVXLnWXTF7mLqmmF1nOr2J+X8FDQLEIAdYrUiVgdXvPBLTCE/CC8s/jbQElJKgmwZ0JmQS3244b3iDcAVaToKwGSHeArAZId4CsBtRbTIKjRVtAugOeSNgk2GiYBOXK4L0IAQA4DX3xvwBPQGIzAaPVSoC4xrK7r4Ldt9Lrr3ndC853+jNNZZa5iy5Z4i4Zs9RzrIy+/MkyTwlZSl/Y7L6Mvfw9eghYIcLACvrrFS715R9eCWj1TMBZ8AS8INoM7J+3Sfz9W4z/3moS3ClMgvrKIAsCuklQXxlkQeAlbhI8aJgEN0Y0CRbFNQnOMEyCbEiQtQWkSZANCbK2wElhEjTaAi5xwJA0CQZYENBXBnlboDsLAopJ8Ip7EQIAcBIaAFbAExC5EjAqsUoADwLyGueveGOcv3Is/eubp7lqv+3055vMLHGXBZ5zl/Ra7Cle+pynpGoJfaHzi77Il/KXv3ktE5esBKxoQSWguTMBZ9MTsEm0HjYqYWKzpRoQySRoDglGMwketJkE37OsDC4XQUA9V0CuDM5WTIJTwkyCn8QxCbK2gMUdENUkiBAAgKPQl//YdJ8JaJUnIGolIGRWAowQUEFDAA0Cvgoynt7H+yr3j8+smDDBW96zo1cIFvlLui72HOuz2Fu6crG7pI7+NaF38hy90yBAX/7mXQ0BcSsBCcwENL8ScPY9AZt49UH/92xU/jlbxGyAHBK0mgQPtMokaF0ZlCbBBYZJUF8Z1A8YqudDgrpJ8AObSfAzy8ogCwJWkyDfFlBNgt3EyiBrC/S4DyEAACfJDdb0gieg5TMBY8MqAfrFQ4BfhoEKMsFfcXCCv3LypMyK307sWvI9pz/39mSxp6z7QndJ32c9x56n1wl6kUXiWmy5rCFgiTvxSkBLZgKS2ROwUbQg1ot/vpwNkNsC4SbBt1toElyvmARXKdWA5pkEP7KZBE9aTIKD9baAW60G9DNMgg2yGqAfMIQQAICT9M2q/xUNAf+CJ6DVMwFmCBCVgHH85S9DQCWZQO8T6X2ir6KK3nfQX8+Y7Ct/cJKv7MYZ/sofOf290Bzm0Rf9PG/pHxZ6jz0x33Ns2QLPsYP0+tdCbylZSF/o7MW/kL/4S+lfl1hCwCL6Am+zSoCnPSoBZ98TsFGEEDmDsJHPBhQalYQXRcWgeSbBlxWToPW4YeuQYGtMgqPEyqBqEhwiTIKPxDQJspXBpkt7IwQA4CS5weqL6Uu/Fp6AhD0BcWYC+FyAqASIaoAMAX5eEWAhgIYB/T5JXJN9FZ9P8pXvn+KreI7+9WOTfWW3Tc2s6OLU98UznuoL53nLrpvrLes1z1M6aZ6vdAu9l9IXP6F3Mp/e53v0i7786aXfF4rrWdu1yFINKDGqAZZKQJLNBJxNT8AG5fexjv+79H++XBmU2wKJmwRfUUyC29rIJDjNZhIcK1YG45gEPTaTIGsLdHuQmwSbuiMEAOAoOb7Qj3OCtYfTeSagXTwBaiUgykyAORtgrQRMUEOAn4WAcjJZuU+mdxoG6FVOpvoqiqf4ynZO9Vesn+otWzTdVzF9mq/i6eneskemect6T/dX3jHdW/7LGb7Sa6Z7Sy/Kd5dkzPmhPn8wzVXYKd9b4p/lP9aDXjfM8pTdOsdbdk++tyxnjq/s8dne0tH013PofQX99ZbZnrI3nvGVfTSHvtDpy588I+5z6Z29/OeKl/88+sLWQwB9+St3HgKMSkCpJQzoAaCk7SsBaeIJYP/858XvZ60IARs02RYoiGMSPKAMCb5uMwnubKFJcIHNJKgeN5y4SbDB9WhMkyBCAAAOww8RCtZuhyeg3WcCLC//CJUA5TJDgB4EzGuack2Xl7eczKD3Gca9jMyk95n0Pst25YtrtuUqJTQM0KuUPMNe/vyuX3PFy19WAOyVgAXNrAS0ZCZgWYRKQLp5Ati/h/3+1ighZINSadjsMv/+rbYhwZ2GSVBtC+yxHTDUHJPgIqUtMNfWFmiZSbBBugNYNSCQo28LdH2QNHXrgxAAgNP0DdY9A09AW8wE2LcDIs8ENKsSQH89xauGgAoyzau//OV9On1xqy9/SwgQ93yfCAE+FgJKjQAwh/56tscaAlgl4JkIlYB5zaoEiJc//fWz7naeCUgDTwB76a8SIWWNEUDMf0+4SfB9i0lwl80kKNsC+4RJULYFDgmT4DvCJHiEB4HVhkmwmAeBxYZJsKJVJsHHTJOg5YAhtimgmwQRAgBIAuhL/356NcIT0BaegBgzAb6YMwFRKwFTIlQCplsqAWUJVQLyE6oEyKtMrwKolQBveCWg9TMBJUk7E3A2PQHs3yd/v8+LUBJpW8CcDYhtEnwtIZOgPiT4ns0kWGScK6C2BWQ1YKY4YEhWA6RJcIxx3PBnvBrwpKgG6CuD0UyCDd0eHOz0//8B0OHpl1l7ab9gXXW6zgQ45Qloo5kA4x5eCShrYSXA+vK3twOizQQ0rxIQaSagHSoBaeIJWOMuKlzpNmcY1ojZgPXGbECRpS1grgzqBwyZK4P6AUPmbAALAnJlcAc3Cb5lmAQ3RczS+QkAAB1PSURBVDQJFsY1CU43TIInuElwnGgLsE2BkRaT4BdqW8BtMwnyIcEchAAAnKZPZsV/6HMB8AQk40xApEpAS2YCEqsEJN9MQLp6AuiL/Et6v4P9DK7wFC9YofyeI7UF5D9/s1JFiGwSVM8VkCuDVpPgIWESlEOCR4RJ8KjNJGieKzAvypCg1ST4cRyT4Cm5MmiYBBECAEgK+mXVDk2OmYD09wQ0uxLQbjMBohLQTjMB8AREnQkofdFVlKX+/C2jIWC5+DpWKb/PdfQe2yRYIFYGVZPg/jYyCS7hJsFjxsqgbhIMCZNgrTAJ1guT4Ic2k6BcGfynMAmespkE9SHBfggBACQDOYH6n9GX/wl4AhzzBLRiJkBUAHxtOxMQVglol5mAjuMJoPd1L//oyHcj/fwt8xxbsNxobZiVC/l7CzMJhrUFWmsS3KCYBFcqBwzJlcGWmQQ/t5gExQFDbGXQNAkiBACQDOR2q+ucG6zZko4zASnuCbDNBJQ3uxIwK14lIMGZAHgCWjAToBX+64WMwvvi/fwtpSFgmVLZWKXMBoS1BVSToNguaJ5JcIfNJLhJMQmubSOToD4kaDUJDhUmwUGmSdCPEABA0sDOEaAh4At4ApJrJgCegNTzBNAAsG/DT4q8if7ssRCwVHx9K5SvwTobYDcJmnMGiZsEdysmwe1tZBKcajMJjuFtgbgmQX1lECEAgGShb1Z1Zv+s2oPwBMATAE9ASz0BBY+35GePPocFS8TXK2cDzLaAuTJoNQkWxjEJWo8bbh+T4CyxMtg8kyAfEuRtgYEIAQAkE7nBuifgCYAnAJ6AxD0BNAQUveAqvrQ1P3c8BHjMr3WF0d6wrgzatwXCqwH6yiBrC+wyTIL7hDvAahLcH9ckuNpmEtSPG7aaBGe10CQ4WK4MIgQAkEz0D9ZfTl/+pek0EwBPADwB7eEJ2KAVTG+rnzv6bBYs5l/3Mf51L1dmA+Tvf434/cU2CR61mAR320yCe20mwQPGAUO6SfCwMAmyIUHVJMiGBM22wAJbW6C5JsGhikkQIQCApKNfoG4UPAHJMxMAT0DyeALoy7dkk6vg6rb+meMhQFRGlhpfq/m1GG0Bl/WUQbtJcGsck+CrUU2C22wmwfVGNUC2BYptJkFZDZDuAFkNqLeYBEeLtsAIW1tAdwc0uB9BCAAg2cjJqrqof1btXngC4AmAJ4BXBBrp/cn2/Jmjz2vBImVlcqn4etnXt1LZcrCYBF3SJFhgrgzybQHdJChXBncKk6BcGXxVmAT1lUEWBF7iJsGDNpPge80wCVbZTILHuUlwPA0BukmQDQmqJkHZFkAIACBJ6R+s6UUDwKfwBMAT0FE9AfRF+9omX7HvbPy8sRDwrHwmRggwtwUimwSLDE+B3BaIbRLcbzMJyiFB0yR4UJgEDxtDgmtt5wostZ0rIFcGZysmQTYbkKBJMGMIQgAAycijXY7/gL78l6XDTAA8AfAEJFwJcBV/uN5V+Nez/fNGn92ChTIkiecgZwNMk6AZYvRtgVgmwaM2k6A+JNg2JsHnuElQXxlcYJgEq2wmwePCJPiBMAl+IkyCn6kmwYzHEAIASFYGBOpu6hesrYAnAJ6AdPcE0GvhJt+733fqZ02GAPmsnhPPY5kSdtSVwTXuKCZBra1NgusVk+AqpRqgDwm21CQoqwH/QggAILkZkFUzuH+g5nN4AuAJSDdPAL0fWKsVZDv9M8aY7y3LZ8/vWfG8zLbAMf71y4qHfWVQegzCTIJaW5gEX1BMgmvayCQ4SqwMCpOgexhCAADJTF9P9YX9A7Uz4QmAJyAtPAGuotI1ruI/Ov1zZYeFgPlKC8WoBojnEM0kaN8WkCuDclsgcZPgK4pJcFsbmQSn2UyCY8XKoGkSPJmBEABA0tM/WBMYkFW7MVVnAuAJ6PCegE+e95Q87PTPUSzoc86fJ56jnA1YJJ5PmEnQpawM8opAoWVb4AXl1MLIJsEDikmQBYE97WASVI8bjmESzHgSIQCAVODhrNprBgRr34UnAJ6AFPIETFkRLLvA6Z+dRNBDgP5cFyjPzL4tYDUJhp8yKLcF5Mqgvi2gmwTlkOBOwySotgX22NoCsUyCq2wmwUVKW2CurS0Q2yR4MmM4QgAAqUL/zJo/DwjWVcETAE9AsnoC6P351RlH3U7/rDQX+vzz5xrhij27UiJXBheLcBRuErSvDEY3CbIhQdUkuMtmEnzNZhKUbYFDwiT4jjAJHuFBwDQJFvMgsLjFJsFPEQIASC0GBGr7DAjWVMITAE9A0ngCXMXrVrTS3e80LAQ8I56vrLAsVJ6XXBmMZxI03AE2k+A2m0lwV0ImQX1I8KBtSPA9y5CgbAuo7gC1GjBTHDAkqwHSJDhGrwZk5CEEAJBqPByovpeGgOJUmQmAJyANPQGekuXLM0q6Ov2z0FawEDDHqz/vecrzfDbCbMAy28pgmElQkyZBsy1grgwesa0M6gcMmSuDLAjoK4OsLfAWbwtYTYLvNsMkWG0zCZ7gQWCcYRJECAAgRXk4WHcnffG/B08APAFnzRPgKV6wNKPA4/T3fnuQz0OAqL4oswHyWcpNiiWRTIJR2gKblG2B2CbBN3lbQDUJ7uNBwDQJHrKZBI8Ik6B5roC+MnjMZhIMHxK0mQQzRiEEAJCq9A9W30pDwFvwBMAT0E6egIZlnmOzlnuLfuL093p7w0LAbK/53OfJ2QBlW2Cx8nysJkHTf7CO3mObBAtsJsFDYmWw5SbBo8bK4BLFJDjfMAmGLCuD7IAh3STIVwbdYxACAEhlBgaqf05DwGp4AuAJaCNPQIgGgMeedRV2cvp7+2xCP598+bnMEc99njIbEGYS9FjdAYZJ0BXFJBjWFpAmwUMtNAluUEyCK3lboCUmwQ8zEAIASHkGB8r/c2BWzXAaAuqScSYAnoCk9wS8TF9sv3P6+9hJZnnL89nnM9unfx7yuasrg+EHDEU2CYa1BVSToKu1JsEXxcqgNAmubZ1JMGMcQgAA6cLAYPUdg4I1r8ITAE9ArJkAej+52FMyY7GnNNPp79lkgX52+TOVz0ZWYoy2gFgZNLcF4psE14eZBE13QOImwd2KSXB7G5kEpxomwRMZ40c4/ewBAG3Io8Hq7oMC1TMGBWs/gicAngDFE7BvkbvkobWu2m87/T2ajLAQMEN8Xvnic9FXBs1tgbgmQXVl0G3qhPVtAbEyGNMk+JZiEtyrtAX0lcGWmQQX2kyCs8TKoDAJuiZNdvrZAwDagUcCdTcNCtTOpy//T1JmJgCegLb0BBxa6D32KH1hZTj9vZgKTGMhQPnMZiufRySToHquQLhJ0FwZNNsCehAIrwawIHBYuAOkSXAfbwu8ZjMJ7m+2SVAfErSaBGdZTIL1CAEApDc0CNxC/+S/hL78T8ITkL6eAPrCP7LQfeyJ+ZkVabnC195M85fnT1c+t3wxG/CMMhsgtwVUk6A8ZdBqEiwyVwZ5RSC6SXC7aAtIk+Bum0lwr6UtwDYF5AFDuknwsDAJsiFBsy2w3NYWiGESdE1GCACgI0Bf/rfRILCa3r+EJyAtPAElNAyMnOeqyHL6eysdmOotz58mKjkzlc/KbAtEMgkKd0ACJkE5G2A3CW61mQR3JmQS3G47bniDcAdYTYKyGiDdAbIaIN0BrBpQixAAQMdhkKv224OD1XfRALARnoCU8wRU0pf/hAW+0mynv4/Skan+8vypItSZswH656NXZsTKYIS2gH1bQJ4yuNo4ZbDIcsrgJvriN1YG+baA1SS4U5gE9ZVBFgR0k6C+MsiCwEvcJHjQMAlujGgSLIprEpxBQ8BUhAAAOhpDu5Z879Fg9f/Rl/62pJoJgCdArQDU0QAwbb6v9Bqnv186ApNFCJgmKjszZRvHq7QFvFFMgsopgxaToOIOsJwroJnbArFNguaQYDST4EGbSfA9y8rgchEE1HMF5MrgbN0k6JqOEABARyWn+0fnPxas+c2QQNVY+uJ/HZ4AZzwB9OV/nP6J83n61zlz3eWXOP190RFhIWCK8fmWGW0BWbmZ441vElwaZhIsNkyCa8VsQHSToPW4YXnAUGtMgtaVQWkSXGCYBPnKoGsmQgAAQGdIsPbGIZnVT9MgsJuGgFPwBLSLJ6Ay31O6hIaAXnNc5UGnP3Ogw0LAZGX402gL2GYD4poEjVMWbSZBt1kNsJgEtWgmwbdbaBJcr5gEVynVgMgmwSqEAABAJIYGQ9fSADCUvvy3PpZZ9XlqzAQknSegaJavfN5Mb+lf5vhCP3b6MwXRod8X+ezzn0I//6nK5yrbAqZO2GYSFGczmG0BfVsgkkmQzwbQMLBei2AS5EGguSbBlxWToPW4YeuQYAyToCsfIQAAEJshvlA2ffkPoCFg/eOBqg/hCYjoCThM/3rGDG/pH6d1MO9+OqCHAP3zn6JWA2RbQHUHeMxtAWs1IIpJ0GU1CarbAnJlUG4LJG4SfEUxCW5rsUmw0jUHIQAAkDhP+Ct/9Fhm9fXDMkP3DQtUjX0ys3rtE/6qd58MVH+Rzp6Aaf7yWvpi2EP/9L+AXkPo9fuZ6N+nDfT7JJ99X8jPf6qo+MgKzyyf0hYwVjUTNAm6VJOgXhGwmgQL4pgEDyhDgq/bTII7W2gSXKCbBF3PIAQAAFpPni/042H+mhueyKzq9VRm9TgaAtbREPAevX+ZIp6AOhoCXp3iL19I70OneCv+MC2z4lL6dX3L6WcL2h8ZAiYa1QB9PmC60d4ps7UFhK/BY10ZtG8LWE2CxXw2QF0ZlNsCcmXQbAuYQ4I7DZOg2hbYYztgqDkmwUVGW6AcIQAA0J4M/tEH381z12TkBau7Dw9WXfd0oKonDQF/pi/9h2gAeJzex9P7XHpfTa/t9MX/Jr2K6FVPr1OJzQRUfkbvlWN9le/S/zPfM85XsYnel9CX/4zxmRV59D6I/p/7fRPpi318oPyXk7xlV0xylwXGacWdnX4+IDmgwTF/vKgUTWQVIaMtUEESMgl6rCZBoy1gMQmabQH1lMHIJsH3LSbBXTaToGwL7BMmQdkWOCRMgu8Ik+ARHgRWGybBYh4EFpsmQdc8hAAAQPIyLlj2w9GZFVljMiuuotf1o+ifzkdkVnjygmUXOP17A+kDCwHjxNzIRGU2QM6BRDMJzpX6ZotJ0FwZjGoSjLItYM4GxDYJvpaQSVAfEnzPZhIsMs4VeJaUuhYgBAAAAOjYjPFXTh4r2kcTxKyInA2Q2wLSJGi0BYTRUc4GGG0BMRvwnJgNMEyCbtMkaGwLGLMBRZa2gLkyqB8wZK4M6gcMmbMBLAjIlcEd3CT4lmES3BTRJFiomARLXc8iBAAAAOjY6CFAzJOImZFJymyA3BYINwmWWlYGLSZBsS0Q0SQYoS2wSdkWiG0SVM8VkCuDVpPgIWESlEOCR4RJ8KjdJIgQAAAAoKMzioaAMYpnYgKfDTC3BeTpkTMsswFlxhkPsUyC9m0Becrg8/yUweI4JsECsTKomgT3t5FJcAkpcS1GCAAAANCxYSFgtLFhorcFJhqbI2Jl0HLAkNUdEN0kWKKEgBKbSdB0B4SZBMPaAq01CW5QTIIrzQOGXEsQAgAAAHRsRvmrJo8SZ1KMVVZLJwp/hLoyaDcJzo5kElS2BSynDHrCTYJhbQHVJMhPGWyuSXCHzSS4STEJrrWaBF1LEQIAAAB0bPJECJDrp+OEZ8K+LRDNJChPGTTaAhZ3QBSTYNhsgN0kaLoDEjcJ7lZMgtvjmgQRAgAAAHR4WAgYqfgoZFtgQoRtAatJsNx2ymBZ4ibBCCuDVpNgYRyToPW44RaZBF3LEQIAAAB0bEbQEJAnDJWjFRGVdWXQdAdMt7kDjHMFpEnQG24SlNWAcJOguTJo3xYIrwboK4OsLbDLMAnuE+4Aq0lwf1yT4GoaAlYiBAAAAOjYjAhUTR4hdNXyjIoxkVYG/UpbQDUJeqOYBL1Wk+BSIRGymgSLzLaAO55J8KjFJLjbZhLcazMJHjAOGNJNgoeFSZANCXKTIEIAAACAjs5wFgLkSZa8GhAyqgHjIswGxDMJylMGrSZBfVsgpknQdsqg3SS4NY5J8NWoJsFtNpPgel4NOOpajRAAAACgY8NCwNOZ+qmW8hRLfTYgRMb6rCbBSdIk6As3Cc4xTIJiZdDWFnguwraAPGUwzCTokibBAnNlkG8L6CZBuTK4U5gE5crgq8IkqK8MsiDwEjcJHrSZBHk1wLUGIQAAAEDHhoUAdtLl0+JUS6MtoJxOOV45edJiElRWBi1tAa95yqDFJKicMhjbJFhknDIotwVimwT320yCckjQNAkeFCZBoxqAEAAAAKCj8yQNAU/xY65pEDCOsta3BaKZBOUpg9PoC181CVq3BaKbBOVsgGkSLDZMgvq2QCyT4FGbSVAfEmy2SdC1Pt/pZw8AAAA4CgsBT9IAIKsBcjZAbguY1QDRFjBMguVWk6DFHWBtCyy0tQWWKLMBK2wrg2vcUUyCWtuaBA8jBAAAAOjoPBGoGvMEDQBPBWgQoC/+EXw2IMRnA0bZVgbt2wLylEG7SXBOJJMg2xagL3yzLcAqAnoIsJsEeQhg2wJaBJOg1hYmQX7A0JNOP3sAAADAUYYFqiazEMCqAbItILcFwkyCSgiIZxLk7gCPuS0QVg2IYxK0bwvIlUG5LZC4SfAVxSS4zWgLvJ2x6Xannz0AAADgKI8FaiYPYyEgUE2DQEhvC/hlW8BmEvSZJsHJMU2C5rbAPN4WSNAk6FJNgqwiUGjZFpCzAdFNggcUkyALAnuimQQbDrk3XuL0swcAAAAchYWAx+mL36wGsPmAkF4NEG2BSCZB+7aAnA2Y6SuztQWimwTVbQGrSTD8lEG5LSBXBvVtAd0kKIcEdxomQbUtsMfWFuArgzVvunZ0cvrZAwAAAI7CQsBj9MU/LFDNg4AZAqpIbJMg2xYoV9oCFRaT4GxfFJOgx2oSNNoCFpOgfWUwukmQDQmqJsFdNpPgazaToFAKz3f6uQMAAACOM4SFABoAHqfXMEs1wLotMNrmDmgbk6C5MhjPJLg+iklwm80kuCsBk+Ab7p0ZTj93AAAAwHFYCBiaqYcA3hbgswF6CNC3BaxtARYC7CZBORsgtwVUk6C6LSBnA4y2gG02YJltZTDMJKhJk6DZFjBXBo/YVgb1A4bMlUEWBPhxw1OdfuYAAABAUkBDwNgh9MXPqwE0DIS3BUQ1IJJJUF0ZVE2CrBqgmARlNUBdGbSYBD16WyDMJBilLbBJ2RaIbRJ8k7cFFJNg44FO2y9w+pkDAAAAScHgQM3kwfTFPzRQQ+RsgNwWMFYGm2USLDe2BeynDMYzCS4JMwkWGSbBdfQe2yRYYDMJHhIrg6ZJ8HXt1Tudft4AAABA0vCICAFDeBAwZwPktoBxroA0Caorg369LTDRYhKssJoEfVZ3gGESjOQOMFYGTXeAYRJ0RTEJhrUFpEnwkM0kuHe5088aAAAASCpYCHiUh4AaYrYF9NkA+7aA1SRonjI4XjllUF0ZtJgExbZAmEkw4gFDkU2CYW0B1SToimkSPOn0cwYAAACSDhYC6EUeFSFgqAgCcjZAbgtIk+DISCZBf0XYtkA0k6A8ZXCebWXQ3BaIbxJcH2YSNN0BkUyC/3C9eaPTzxkAAABIOgYGa0cMYiEgyIKAXhGQ2wL6bIAeBOQpg/FMgpNimgRLlZXBssRNgurKoNvUCevbAmJlMIpJcJd2aKDTzxgAAABISgYGagbTi+jVABECLG2BCCbBTPOUQbtJUA8Bpjtgus0dYJwrEMUkqJ4rEG4SNFcGzbaAHgTCqwHcJDjG6ecLAAAAJC0DaAh4mL74BwVraRCoJoOV2QCLSTBQFbYtIGcDIh0wNEXZFlBNgvnRTIJeq0lQnjJoNQkWmSuDvCIQ3SS4XXsfVkAAAAAgFjQEPPlwsIYMpNcgMRswWJkNiGQSHGExCYYUd4A5GzCpVSZB4Q5IwCQoZwNsJsH1Tj9XAAAAIOlhlYABPATUEt4WUGYDhkQxCeo6YbYtUBnTJGjfFrCcMujTTxk0VgYjtAXs2wLylMHVximDRZZTBjdpBawasNTpZwoAAACkBP2yagb3pwHgYUsIqLG0BVR3gHqugLUtEH6uQJhJ0Gs1CRptAW8Uk6ByyqDFJKi4A9RzBeg13unnCQAAAKQM/bLqB/ejAWAACwJiNkBuCxhtAaETltsCcjbg6WaZBNm2QJm5MsglQmJbII5JcGmYSbDYMAmuNWYDCgc4/SwBAACAlEKGgP4iCAwUIcDcFohtEpSzAXJbYKzqDlC2BdRzBWZEmA2IaxIUswFhJkEWArRC6IABAACA5pJDQ0AuCwFZdaQ/ffGrbQH7toDFJBiQpwzaTYLmyqC5LVDOtwXkKYMWk6ByyqDFJMi2BeiL32wL6NsCdpPgal+xz+lnCAAAAKQkLATk0Be/Wg1g2wKDgno1YLBqEsy0mwRDhkkwzzAJRl4ZjGcS5O4Aj7ktYK0GhJsEV7lLipx+dgAAAEBKw0JAX/riz82qI3I2YECgxmgLmLMBdpMg2xYI6W2BBEyCk6OaBJW2gAgB8UyCy1wlE51+bgAAAEDK8yAPAXUkh165lmqAdVtAPVfgcWU2wGISVE4ZtJsEzXMFrCuDM31ltraAMAl6rCuDsi2w3H3sBqefGQAAAJAWPNilbthDLARksSDA2gJ1RK4M6tsCoi0gKgJhJkHRFhhhNwmybQH6wjfbAmxboFxpC1QkZhIUBwwt9h6rcvpZAQAAAGnFA1n1gx+kAeAhevG2QNBsCzwcaJ5J8GmLSTCyO2BygibBuSIE6NsCJX91+jkBAAAAaQcLAX2CLATUk4fEbIDRFghENgkOjWISHC5mA8JMgv4K2wFD+myA3BaQJkGjLeAxtgWOOv18AAAAgLSFhYAH6IufVwNEWyBX2RbgswERtgXkbIDaFhjOtwX02YBIJkHLAUM2d0C4SbC8p9PPBgAAAEhretMQcD998ffJqicP0hDQV84GZFnbArpJsFppC9QYswF2k+AI1SToj24SnCxCgNwWELMBi51+JgAAAECHQA8B9eQBevUxZgP0bQGrSbBGWRmsiWsStG8LyFMGx4sQoLsDxMqgXg141elnAQAAAHQoWAjoLULAA0HWFqi3tAX68yvcJChPGQwzCRorg3aTYMiYDbCZBEtnBcsucPo5AAAAAB2OXl3qc3vRF79eDRBtgSylLRDFJGjfFrCaBM1qwEjDJFhpmgT5uQKVRVP8lV6nv34AAACgw0IDwK/uy6r/Z+8ux4l9NiCeSdA4YMhiEtSDgDxlMIJJcMfkH33wXae/bgAAAKDD0ztQG6QhoIxVA3orswH2bQGLSTConjJYYzUJipXBCCbB8U5/rQAAAABQuNNV++2/B+sf69Wl/nO1LfBghG2BcJOg9ZRBi0mQbQv4Q/vzMmuucvprBAAAAEAU/nJp9YW9sk5MuC+rvqG3CALW2QDTHSBnA6KZBIdlVr37RKAKO/4AAABAqpDT/aPzewXr7uqVdXzF/cG6z3hbIGiuDFpMgkHTJPhosPbdR4PVI4fiT/wAAABA6tOry/Hre3ep+1ufrLonHwrWL3woWLsjJ1i3LidQO7FfVu3DAwK1v38kUO92+vcJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgLfl/uKyBHOHuWpMAAAAASUVORK5CYII=" alt="BugLens Logo" style="width:36px;height:36px;object-fit:contain;flex-shrink:0;filter:drop-shadow(0 0 5px rgba(255,255,255,0.5)) drop-shadow(0 1px 2px rgba(0,0,0,0.2));border-radius:6px;" />
+        <img class="brand-logo-img" width="36" height="36" src="${escapeHtml(LOGO_DATA_URI)}" alt="BugLens Logo" style="width:36px;height:36px;object-fit:contain;flex-shrink:0;filter:drop-shadow(0 0 5px rgba(255,255,255,0.5)) drop-shadow(0 1px 2px rgba(0,0,0,0.2));border-radius:6px;" />
         <div style="display: flex; flex-direction: column; line-height: 1;">
           <div class="brand-title" style="display: flex; align-items: center; font-size: 20px; font-weight: 800; letter-spacing: -0.02em;">
             <span class="brand-text-mono">Bug</span>
@@ -1850,13 +2282,13 @@ export const SidePanel: React.FC = () => {
 
       <div class="header-info">
         <div class="title-area">
-          <span class="severity-badge" style="background-color: ${severity === 'P0' ? 'rgba(239, 68, 68, 0.15)' : severity === 'P1' ? 'rgba(249, 115, 22, 0.15)' : 'rgba(59, 130, 246, 0.15)'}; color: ${severity === 'P0' ? 'var(--red)' : severity === 'P1' ? 'var(--orange)' : 'var(--blue)'}; border-color: ${severity === 'P0' ? 'var(--red)' : severity === 'P1' ? 'var(--orange)' : 'var(--blue)'}">${severity}</span>
-          <h1>${title || 'Unnamed Bug'}</h1>
+          <span class="severity-badge" style="background-color: ${severity === 'P0' ? 'rgba(239, 68, 68, 0.15)' : severity === 'P1' ? 'rgba(249, 115, 22, 0.15)' : 'rgba(59, 130, 246, 0.15)'}; color: ${severity === 'P0' ? 'var(--red)' : severity === 'P1' ? 'var(--orange)' : 'var(--blue)'}; border-color: ${severity === 'P0' ? 'var(--red)' : severity === 'P1' ? 'var(--orange)' : 'var(--blue)'}">${safeSeverity}</span>
+          <h1>${safeTitle}</h1>
           <div class="meta-pills">
-            ${bugUrl ? `<a href="${bugUrl}" target="_blank" class="url-badge">
+            ${safeBugUrl ? `<a href="${escapeHtml(safeBugUrl)}" target="_blank" rel="noopener noreferrer" class="url-badge">
               <svg style="width:12px;height:12px;margin-right:4px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
-              ${bugUrl}
-            </a>` : ''}
+              ${escapeHtml(safeBugUrl)}
+            </a>` : (bugUrl ? `<span class="url-badge">${escapeHtml(bugUrl)}</span>` : '')}
           </div>
         </div>
       </div>
@@ -1866,21 +2298,21 @@ export const SidePanel: React.FC = () => {
           
           <div class="section-card">
             <span class="card-label">Description</span>
-            <div class="card-content">${description || 'No description provided.'}</div>
+            <div class="card-content">${safeDescription}</div>
           </div>
 
           <div class="results-row">
             ${expectedResult ? `
             <div class="section-card">
               <span class="card-label">Expected Result</span>
-              <div class="card-content">${expectedResult}</div>
+              <div class="card-content">${safeExpectedResult}</div>
             </div>
             ` : ''}
 
             ${actualResult ? `
             <div class="section-card">
               <span class="card-label">Actual Result</span>
-              <div class="card-content">${actualResult}</div>
+              <div class="card-content">${safeActualResult}</div>
             </div>
             ` : ''}
           </div>
@@ -1890,14 +2322,14 @@ export const SidePanel: React.FC = () => {
             <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
               <span class="card-label" style="color: #818cf8; font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;">🧠 AI Root Cause Triage</span>
               <span style="background: ${triageResult.affectedComponent === 'BACKEND' ? '#ef4444' : triageResult.affectedComponent === 'EXTERNAL_API' ? '#f59e0b' : '#3b82f6'}; color: #ffffff; padding: 2px 8px; border-radius: 4px; font-weight: 700; font-size: 10px; text-transform: uppercase;">
-                ${triageResult.affectedComponent}
+                ${safeTriageComponent}
               </span>
             </div>
-            <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px; color: var(--text, #f9fafb);">${triageResult.rootCause}</div>
-            <div class="card-content" style="margin-bottom: 10px; font-size: 12px; color: var(--text2, #94a3b8); line-height: 1.5;">${triageResult.technicalSummary}</div>
+            <div style="font-weight: 700; font-size: 14px; margin-bottom: 6px; color: var(--text, #f9fafb);">${safeTriageRootCause}</div>
+            <div class="card-content" style="margin-bottom: 10px; font-size: 12px; color: var(--text2, #94a3b8); line-height: 1.5;">${safeTriageTechSummary}</div>
             <div style="background: rgba(99, 102, 241, 0.12); border-left: 3px solid #818cf8; padding: 8px 12px; border-radius: 4px;">
               <span style="font-size: 11px; font-weight: 700; color: #818cf8; display: block; margin-bottom: 2px;">💡 Recommended Fix:</span>
-              <span style="font-size: 12px; color: var(--text, #f9fafb);">${triageResult.suggestedFix}</span>
+              <span style="font-size: 12px; color: var(--text, #f9fafb);">${safeTriageSuggestedFix}</span>
             </div>
           </div>
           ` : ''}
@@ -1905,7 +2337,7 @@ export const SidePanel: React.FC = () => {
           ${testData ? `
           <div class="section-card">
             <span class="card-label">Test Data</span>
-            <div class="card-content" style="font-family: monospace; white-space: pre-wrap; font-size: 13px; background: rgba(0,0,0,0.2); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border);">${testData}</div>
+            <div class="card-content" style="font-family: monospace; white-space: pre-wrap; font-size: 13px; background: rgba(0,0,0,0.2); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border);">${safeTestData}</div>
           </div>
           ` : ''}
 
@@ -1914,19 +2346,19 @@ export const SidePanel: React.FC = () => {
             <div class="device-grid">
               <div class="device-item">
                 <span class="card-label" style="font-size:9px; margin-bottom: 2px;">OS</span>
-                <span class="device-value" title="${osName}">${osName}</span>
+                <span class="device-value" title="${safeOsName}">${safeOsName}</span>
               </div>
               <div class="device-item">
                 <span class="card-label" style="font-size:9px; margin-bottom: 2px;">Browser</span>
-                <span class="device-value" title="${browserName}">${browserName}</span>
+                <span class="device-value" title="${safeBrowserName}">${safeBrowserName}</span>
               </div>
               <div class="device-item">
                 <span class="card-label" style="font-size:9px; margin-bottom: 2px;">Resolution</span>
-                <span class="device-value" title="${resolution}">${resolution}</span>
+                <span class="device-value" title="${safeResolution}">${safeResolution}</span>
               </div>
               <div class="device-item" style="grid-column: span 2;">
                 <span class="card-label" style="font-size:9px; margin-bottom: 2px;">User Agent</span>
-                <span class="device-value" style="font-size:11px;" title="${ua}">${ua}</span>
+                <span class="device-value" style="font-size:11px;" title="${safeUa}">${safeUa}</span>
               </div>
             </div>
           </div>
@@ -1940,14 +2372,14 @@ export const SidePanel: React.FC = () => {
             <button id="copy-steps-btn" class="steps-copy-btn" title="Copy summary steps">
               <svg style="width: 14px; height: 14px;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3"></path></svg>
             </button>
-            <pre id="steps-summary-text" class="steps-plain-block">${stepsSummaryText || 'No steps captured.'}</pre>
+            <pre id="steps-summary-text" class="steps-plain-block">${escapeHtml(stepsSummaryText || 'No steps captured.')}</pre>
           </div>
 
-          ${mainImageIndex !== null && screenshots[mainImageIndex] && typeof screenshots[mainImageIndex] === 'string' && (screenshots[mainImageIndex].startsWith('data:') || screenshots[mainImageIndex].startsWith('http')) ? `
+          ${mainScreenshotSrc ? `
           <div class="section-card">
             <span class="card-label">Main Screenshot</span>
-            <div class="main-screenshot-card lightbox-trigger" data-src="${screenshots[mainImageIndex]}" data-caption="Main Screenshot">
-              <img src="${screenshots[mainImageIndex]}" alt="Main Screenshot" onerror="this.onerror=null;this.parentElement.parentElement.style.display='none';" />
+            <div class="main-screenshot-card lightbox-trigger" data-src="${escapeHtml(mainScreenshotSrc)}" data-caption="Main Screenshot">
+              <img src="${escapeHtml(mainScreenshotSrc)}" alt="Main Screenshot" data-hide-on-error="true" />
             </div>
           </div>
           ` : ''}
@@ -1996,13 +2428,7 @@ export const SidePanel: React.FC = () => {
 
         <!-- Tab 4: App Storage -->
         <div id="storage" class="tab-panel" data-title="Application Storage">
-          <pre class="code-block">${
-            JSON.stringify(storageSnapshot, null, 2)
-              .replace(/"([^"]+)":/g, '<span class="json-key">"$1"</span>:')
-              .replace(/: "([^"]+)"/g, ': <span class="json-string">"$1"</span>')
-              .replace(/: ([0-9]+)/g, ': <span class="json-number">$1</span>')
-              .replace(/: (true|false)/g, ': <span class="json-boolean">$1</span>')
-          }</pre>
+          <pre class="code-block">${highlightJsonToSafeHtml(storageSnapshot)}</pre>
         </div>
 
       </div>
@@ -2037,12 +2463,15 @@ export const SidePanel: React.FC = () => {
 
     // Lightbox Logic
     function openLightbox(src, caption) {
+      if (typeof src !== 'string' || !/^(data:image\/(?:png|jpeg|jpg|gif|webp);base64,|https?:\/\/)/i.test(src)) {
+        return;
+      }
       var lightbox = document.getElementById('lightbox');
       var img = document.getElementById('lightbox-img');
       var cap = document.getElementById('lightbox-caption');
       if (lightbox && img && cap) {
         img.src = src;
-        cap.innerText = caption || 'Screenshot Preview';
+        cap.textContent = caption || 'Screenshot Preview';
         lightbox.classList.add('open');
       }
     }
@@ -2161,6 +2590,15 @@ export const SidePanel: React.FC = () => {
           copyStepsToClipboard();
         });
       }
+
+      // Hide broken screenshot containers safely without inline onerror attributes
+      document.querySelectorAll('img[data-hide-on-error="true"]').forEach(function(imgEl) {
+        imgEl.addEventListener('error', function() {
+          if (imgEl.parentElement) {
+            imgEl.parentElement.style.display = 'none';
+          }
+        });
+      });
     }
 
     if (document.readyState === 'loading') {
@@ -2181,30 +2619,22 @@ export const SidePanel: React.FC = () => {
     `;
   };
 
-  const failedNet = (networkLogs || []).filter(l => l && (l.failed || (l.status && l.status >= 400) || l.errorText)).length;
-  
-  const statusClass = (status?: number | null) => {
-    if (!status) return 'unknown';
-    if (status >= 500) return 'error';
-    if (status >= 400) return 'warn';
-    if (status >= 300) return 'info';
-    return 'success';
-  };
-  
+  const failedNet = (networkLogs || []).filter((l) => isFailedNetworkLog(l)).length;
+
   const renderLabel = (ev: any) => {
     if (ev.elementLabel) return ev.elementLabel;
     if (ev.text) return `"${ev.text.substring(0, 20)}..."`;
     if (ev.tagName) return ev.tagName.toLowerCase();
     return ev.actionType;
   };
-  
+
   const handleExportHTML = () => {
     const html = exportAsHTML();
     const blob = new Blob([html], { type: 'text/html' });
     const url = URL.createObjectURL(blob);
     chrome.downloads.download({ url, filename: `bug-report-${Date.now()}.html` });
   };
-  
+
   const handleExportPDF = () => {
     const html = exportAsHTML();
     const w = window.open('', '_blank');
@@ -2213,7 +2643,7 @@ export const SidePanel: React.FC = () => {
       w.document.write(html);
       w.document.close();
       w.focus();
-      
+
       const triggerPrint = () => {
         w.print();
         w.close();
@@ -2262,7 +2692,7 @@ export const SidePanel: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             {sessionId && <div className="session-chip">#{sessionId.slice(-6).toUpperCase()}</div>}
             <button
-              onClick={() => setShowSettings(!showSettings)}
+              onClick={() => (showSettings ? handleRequestCloseSettings() : handleOpenSettings())}
               style={{ background: 'none', border: 'none', color: 'var(--text3)', cursor: 'pointer', display: 'flex', padding: 0 }}
               title="Settings"
               id="sidepanel-settings-btn"
@@ -2274,10 +2704,94 @@ export const SidePanel: React.FC = () => {
             </button>
           </div>
         </div>
+        <div className="sp-rec-bar">
+          {recordingState === 'idle' ? (
+            <>
+              <div className="sp-rec-status">
+                <span className="sp-dot idle" />
+                <span>{isAuthenticated ? 'Signed in · Idle' : 'Unsigned · Local'}</span>
+              </div>
+              <div className="sp-rec-actions">
+                {isAuthenticated ? (
+                  <>
+                    <button
+                      type="button"
+                      className="sp-rec-btn primary"
+                      disabled={isRecordingBusy}
+                      onClick={() => handleStartRecording(false)}
+                      title="Start cloud-synced bug recording"
+                    >
+                      ● Record
+                    </button>
+                    <button
+                      type="button"
+                      className="sp-rec-btn"
+                      disabled={isRecordingBusy}
+                      onClick={() => handleStartRecording(true)}
+                      title="Record locally without syncing to server"
+                    >
+                      Local
+                    </button>
+                    <button
+                      type="button"
+                      className="sp-rec-btn danger"
+                      disabled={isSigningIn}
+                      onClick={handleSidePanelLogout}
+                      title="Sign out of Google account"
+                    >
+                      {isSigningIn ? '…' : 'Sign out'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="sp-rec-btn primary"
+                      disabled={isRecordingBusy}
+                      onClick={() => handleStartRecording(true)}
+                      title="Start recording locally without signing in"
+                    >
+                      ● Record Locally
+                    </button>
+                    <button
+                      type="button"
+                      className="sp-rec-btn"
+                      disabled={isSigningIn}
+                      onClick={handleSidePanelLogin}
+                      title="Sign in with Google"
+                    >
+                      {isSigningIn ? 'Signing in…' : 'Sign in'}
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="sp-rec-status">
+                <span className={`sp-dot ${recordingState}`} />
+                <span>{recordingState === 'paused' ? 'Paused' : 'Recording'} · {events.length} steps</span>
+              </div>
+              <div className="sp-rec-actions">
+                <button type="button" className="sp-rec-btn" onClick={handleSnapScreenshot} title="Capture screenshot (Ctrl+I)">
+                  📷 Snap
+                </button>
+                <button type="button" className="sp-rec-btn" onClick={handlePauseResumeRecording}>
+                  {recordingState === 'paused' ? '▶ Resume' : '⏸ Pause'}
+                </button>
+                <button type="button" className="sp-rec-btn danger" disabled={isRecordingBusy} onClick={handleStopRecording}>
+                  ■ Stop
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
         <div className="tabs">
-          {(['steps', 'replay', 'annotator', 'network', 'report'] as TabId[]).map(t => (
+          {(['steps', 'inspect', 'replay', 'annotator', 'network', 'report'] as TabId[]).map(t => (
             <button key={t} className={`tab${tab === t ? ' active' : ''}`} onClick={() => setTab(t)}>
               {t === 'steps' && <><span>Steps</span>{events.length > 0 && <span className="tab-badge">{events.length}</span>}</>}
+              {t === 'inspect' && <span>Inspect</span>}
               {t === 'replay' && <><span>▶ Replay</span>{events.length > 0 && <span className="tab-badge">{events.length}</span>}</>}
               {t === 'annotator' && <><span>Annotate</span>{Object.keys(screenshots).length > 0 && <span className="tab-badge">{Object.keys(screenshots).length}</span>}</>}
               {t === 'network' && <><span>Network</span>{failedNet > 0 && <span className="tab-badge red">{failedNet}</span>}</>}
@@ -2290,31 +2804,100 @@ export const SidePanel: React.FC = () => {
         <div style={{
           background: 'var(--bg2)',
           borderBottom: '1px solid var(--border)',
-          padding: '14px 16px',
+          padding: '0 16px 14px 16px',
           display: 'flex',
           flexDirection: 'column',
           gap: '12px',
           maxHeight: '440px',
           overflowY: 'auto'
         }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <BugLensLogo size={20} showText={true} badge="SETTINGS" />
-            <button
-              onClick={() => setShowSettings(false)}
-              style={{ background: 'none', border: 'none', color: 'var(--text3)', cursor: 'pointer', fontSize: '18px', display: 'flex', padding: 0 }}
-            >
-              ×
-            </button>
-          </div>
+          <SettingsTopBar
+            onBack={handleRequestCloseSettings}
+            hasUnsavedChanges={hasUnsavedSettings}
+            stickyBackground="var(--bg2)"
+          />
+          <UnsavedSettingsDialog
+            open={showUnsavedSettingsPrompt}
+            onSaveAndBack={handleSaveSettings}
+            onDiscardAndBack={handleDiscardSettingsAndBack}
+            onStay={() => setShowUnsavedSettingsPrompt(false)}
+          />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {/* AI Providers */}
-            <div>
-              <span style={{ fontSize: '10px', fontWeight: 700, color: '#818cf8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>🤖 AI Providers (BYOK)</span>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: '10px', fontWeight: 700, color: '#818cf8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>🤖 AI Providers & Models (BYOK)</span>
             </div>
+
+            {/* Provider Tabs */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <label style={{ fontSize: '10px', color: 'var(--text2)' }}>Preferred Provider</label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
+                {(['auto', 'openai', 'claude'] as const).map((prov) => (
+                  <button
+                    key={prov}
+                    type="button"
+                    onClick={() => setUserAiProvider(prov)}
+                    style={{
+                      padding: '4px 6px',
+                      borderRadius: '6px',
+                      fontSize: '11px',
+                      fontWeight: userAiProvider === prov ? 700 : 500,
+                      border: userAiProvider === prov ? '1px solid #6366f1' : '1px solid var(--border)',
+                      background: userAiProvider === prov ? 'rgba(99, 102, 241, 0.25)' : 'var(--bg3)',
+                      color: userAiProvider === prov ? '#fff' : 'var(--text2)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {prov === 'auto' ? 'Auto (BYOK)' : prov === 'openai' ? 'OpenAI' : 'Claude'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <label style={{ fontSize: '10px', color: 'var(--text2)' }}>OpenAI API Key</label>
+              {/* OpenAI Column */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', background: 'var(--bg)', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}>
+                <span style={{ fontSize: '10px', fontWeight: 600, color: '#818cf8' }}>OpenAI</span>
+                <label style={{ fontSize: '9px', color: 'var(--text3)' }}>Model</label>
+                <select
+                  value={userOpenAiModel}
+                  onChange={(e) => setUserOpenAiModel(e.target.value)}
+                  style={{
+                    width: '100%',
+                    background: 'var(--bg3)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
+                    color: 'var(--text)',
+                    fontSize: '10px',
+                    outline: 'none',
+                  }}
+                >
+                  {OPENAI_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  ))}
+                </select>
+                {userOpenAiModel === 'custom' && (
+                  <input
+                    type="text"
+                    value={userCustomOpenAiModel}
+                    onChange={(e) => setUserCustomOpenAiModel(e.target.value)}
+                    placeholder="Custom model ID..."
+                    style={{
+                      width: '100%',
+                      background: 'var(--bg3)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '4px',
+                      padding: '4px 6px',
+                      color: 'var(--text)',
+                      fontFamily: 'monospace',
+                      fontSize: '10px',
+                      outline: 'none',
+                    }}
+                  />
+                )}
+                <label style={{ fontSize: '9px', color: 'var(--text3)', marginTop: '2px' }}>API Key</label>
                 <input
                   type="password"
                   value={userOpenAiKey}
@@ -2324,17 +2907,58 @@ export const SidePanel: React.FC = () => {
                     width: '100%',
                     background: 'var(--bg3)',
                     border: '1px solid var(--border)',
-                    borderRadius: '6px',
-                    padding: '6px 10px',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
                     color: 'var(--text)',
                     fontFamily: 'monospace',
-                    fontSize: '11px',
-                    outline: 'none'
+                    fontSize: '10px',
+                    outline: 'none',
                   }}
                 />
               </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                <label style={{ fontSize: '10px', color: 'var(--text2)' }}>Claude API Key</label>
+
+              {/* Claude Column */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', background: 'var(--bg)', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}>
+                <span style={{ fontSize: '10px', fontWeight: 600, color: '#c084fc' }}>Anthropic Claude</span>
+                <label style={{ fontSize: '9px', color: 'var(--text3)' }}>Model</label>
+                <select
+                  value={userClaudeModel}
+                  onChange={(e) => setUserClaudeModel(e.target.value)}
+                  style={{
+                    width: '100%',
+                    background: 'var(--bg3)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
+                    color: 'var(--text)',
+                    fontSize: '10px',
+                    outline: 'none',
+                  }}
+                >
+                  {CLAUDE_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>{m.label}</option>
+                  ))}
+                </select>
+                {userClaudeModel === 'custom' && (
+                  <input
+                    type="text"
+                    value={userCustomClaudeModel}
+                    onChange={(e) => setUserCustomClaudeModel(e.target.value)}
+                    placeholder="Custom model ID..."
+                    style={{
+                      width: '100%',
+                      background: 'var(--bg3)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '4px',
+                      padding: '4px 6px',
+                      color: 'var(--text)',
+                      fontFamily: 'monospace',
+                      fontSize: '10px',
+                      outline: 'none',
+                    }}
+                  />
+                )}
+                <label style={{ fontSize: '9px', color: 'var(--text3)', marginTop: '2px' }}>API Key</label>
                 <input
                   type="password"
                   value={userClaudeKey}
@@ -2344,12 +2968,12 @@ export const SidePanel: React.FC = () => {
                     width: '100%',
                     background: 'var(--bg3)',
                     border: '1px solid var(--border)',
-                    borderRadius: '6px',
-                    padding: '6px 10px',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
                     color: 'var(--text)',
                     fontFamily: 'monospace',
-                    fontSize: '11px',
-                    outline: 'none'
+                    fontSize: '10px',
+                    outline: 'none',
                   }}
                 />
               </div>
@@ -2556,7 +3180,7 @@ export const SidePanel: React.FC = () => {
             <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
               <button
                 type="button"
-                onClick={() => setShowSettings(false)}
+                onClick={handleDiscardSettingsAndBack}
                 style={{
                   flex: 1,
                   background: 'var(--bg3)',
@@ -2588,8 +3212,41 @@ export const SidePanel: React.FC = () => {
               >
                 Save Configuration
               </button>
+              {isAuthenticated && (
+                <button
+                  type="button"
+                  onClick={handleSidePanelLogout}
+                  disabled={isSigningIn}
+                  style={{
+                    background: 'rgba(239, 68, 68, 0.14)',
+                    border: '1px solid rgba(239, 68, 68, 0.35)',
+                    color: '#f87171',
+                    borderRadius: '6px',
+                    padding: '6px 10px',
+                    fontWeight: 600,
+                    fontSize: '11px',
+                    cursor: 'pointer'
+                  }}
+                >
+                  {isSigningIn ? '…' : 'Sign Out'}
+                </button>
+              )}
             </div>
           </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="error-box" style={{ margin: '10px 14px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <span>⚠ {error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontWeight: 700, padding: 0 }}
+            aria-label="Dismiss error"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -2600,8 +3257,67 @@ export const SidePanel: React.FC = () => {
             {events.length === 0 ? (
               <div className="empty-state">
                 <span className="empty-icon">📋</span>
-                No steps recorded yet.<br />
-                <small>Start recording and interact with the page.<br />Press <kbd style={{ background: 'var(--bg3)', padding: '1px 4px', borderRadius: 3, border: '1px solid var(--border)' }}>Ctrl+I</kbd> to capture a screenshot.</small>
+                {recordingState === 'idle' ? (
+                  <>
+                    No steps recorded yet.<br />
+                    <small>Start recording on the active tab, or sign in to sync with your team.</small>
+                    <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 14, flexWrap: 'wrap' }}>
+                      {isAuthenticated ? (
+                        <>
+                          <button
+                            type="button"
+                            className="insp-action-btn active"
+                            disabled={isRecordingBusy}
+                            onClick={() => handleStartRecording(false)}
+                          >
+                            ● Start Recording
+                          </button>
+                          <button
+                            type="button"
+                            className="insp-action-btn"
+                            disabled={isRecordingBusy}
+                            onClick={() => handleStartRecording(true)}
+                          >
+                            ● Record Locally
+                          </button>
+                          <button
+                            type="button"
+                            className="insp-mini-btn"
+                            disabled={isSigningIn}
+                            onClick={handleSidePanelLogout}
+                            style={{ padding: '5px 10px', fontSize: 11 }}
+                          >
+                            Sign out
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="insp-action-btn active"
+                            disabled={isRecordingBusy}
+                            onClick={() => handleStartRecording(true)}
+                          >
+                            ● Start Local Recording
+                          </button>
+                          <button
+                            type="button"
+                            className="insp-action-btn"
+                            disabled={isSigningIn}
+                            onClick={handleSidePanelLogin}
+                          >
+                            {isSigningIn ? 'Signing in…' : 'Sign in with Google'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <strong>{recordingState === 'paused' ? 'Recording is paused.' : 'Recording is active!'}</strong><br />
+                    <small>Click or type on the page to record steps, or press <kbd style={{ background: 'var(--bg3)', padding: '1px 4px', borderRadius: 3, border: '1px solid var(--border)' }}>Ctrl+I</kbd> for a screenshot.</small>
+                  </>
+                )}
               </div>
             ) : (
               <>
@@ -2689,6 +3405,11 @@ export const SidePanel: React.FC = () => {
               </>
             )}
           </div>
+        )}
+
+        {/* ── Smart Element Inspector Tab ── */}
+        {tab === 'inspect' && (
+          <InspectorTab onError={(msg) => setError(msg)} />
         )}
 
         {/* ── Replay Tab ── */}
@@ -2890,38 +3611,7 @@ export const SidePanel: React.FC = () => {
 
         {/* ── Network Tab ── */}
         {tab === 'network' && (
-          <div>
-            <div className="net-toolbar">
-              <input className="net-search" placeholder="Filter by URL…" value={netSearch} onChange={e => setNetSearch(e.target.value)} />
-              <button className={`net-filter${showFailedOnly ? ' active' : ''}`} onClick={() => setShowFailedOnly(!showFailedOnly)}>
-                {showFailedOnly ? '✕ Errors only' : '⚠ Errors only'}
-              </button>
-              <span className="net-count">{filteredLogs.length} req</span>
-            </div>
-            {filteredLogs.length === 0 ? (
-              <div className="empty-state"><span className="empty-icon">🌐</span>No network requests captured yet.</div>
-            ) : (
-              <table className="net-table">
-                <thead>
-                  <tr><th>Method</th><th>URL</th><th>Status</th><th>Duration</th></tr>
-                </thead>
-                <tbody>
-                  {filteredLogs.map(log => (
-                    <tr key={log.id} className={`net-row${log.failed ? ' failed' : ''}`}>
-                      <td><span className={`net-method ${log.method}`}>{log.method}</span></td>
-                      <td><span className="net-url" title={log.url}>{log.url.replace(/^https?:\/\/[^/]+/, '')}</span></td>
-                      <td>
-                        <span className={`net-status ${statusClass(log.status)}`}>
-                          {log.failed ? `✕ ${log.errorText ?? 'Failed'}` : (log.status ?? '…')}
-                        </span>
-                      </td>
-                      <td className="net-duration">{log.duration ? `${Math.round(log.duration)}ms` : '…'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+          <NetworkTab networkLogs={networkLogs} events={events} />
         )}
 
         {/* ── Report Tab ── */}
@@ -2973,6 +3663,295 @@ export const SidePanel: React.FC = () => {
               )}
             </div>
 
+            {/* ── AI Model Quick Selector Card ── */}
+            <div style={{
+              background: 'rgba(28, 28, 39, 0.75)',
+              border: '1px solid var(--border)',
+              borderRadius: '8px',
+              padding: '10px 12px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+              marginBottom: '4px',
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <span style={{ fontSize: '13px' }}>🤖</span>
+                  <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text2)' }}>AI Synthesis Model:</span>
+                  <span style={{
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    padding: '2px 8px',
+                    borderRadius: '12px',
+                    background: (userOpenAiKey || userClaudeKey) ? 'rgba(99, 102, 241, 0.18)' : 'rgba(255, 255, 255, 0.06)',
+                    color: (userOpenAiKey || userClaudeKey) ? '#a5b4fc' : 'var(--text3)',
+                    border: `1px solid ${(userOpenAiKey || userClaudeKey) ? 'rgba(99, 102, 241, 0.35)' : 'var(--border)'}`,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                  }}>
+                    {userAiProvider === 'openai' && userOpenAiKey
+                      ? `OpenAI • ${userOpenAiModel === 'custom' ? (userCustomOpenAiModel || 'custom') : userOpenAiModel}`
+                      : userAiProvider === 'claude' && userClaudeKey
+                        ? `Claude • ${userClaudeModel === 'custom' ? (userCustomClaudeModel || 'custom') : userClaudeModel}`
+                        : userOpenAiKey
+                          ? `OpenAI • ${userOpenAiModel === 'custom' ? (userCustomOpenAiModel || 'custom') : userOpenAiModel}`
+                          : userClaudeKey
+                            ? `Claude • ${userClaudeModel === 'custom' ? (userCustomClaudeModel || 'custom') : userClaudeModel}`
+                            : 'Cloud Default (gpt-4o-mini)'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setShowInlineModelSettings(!showInlineModelSettings)}
+                  style={{
+                    background: showInlineModelSettings ? 'rgba(99, 102, 241, 0.2)' : 'transparent',
+                    border: '1px solid var(--border)',
+                    borderRadius: '6px',
+                    color: showInlineModelSettings ? '#c7d2fe' : 'var(--text2)',
+                    fontSize: '11px',
+                    padding: '3px 8px',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                  }}
+                  title="Configure AI model or API keys without closing side panel"
+                >
+                  ⚙ {showInlineModelSettings ? 'Hide Config' : 'Change Model / Key'}
+                </button>
+              </div>
+
+              {/* Inline Model Settings Drawer */}
+              {showInlineModelSettings && (
+                <div style={{
+                  marginTop: '4px',
+                  paddingTop: '8px',
+                  borderTop: '1px solid var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                }}>
+                  {/* Provider Selector Tabs */}
+                  <div>
+                    <label style={{ fontSize: '10px', color: 'var(--text3)', textTransform: 'uppercase', letterSpacing: '0.04em', display: 'block', marginBottom: '4px', fontWeight: 700 }}>
+                      Active AI Provider
+                    </label>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
+                      {(['auto', 'openai', 'claude'] as const).map((prov) => (
+                        <button
+                          key={prov}
+                          type="button"
+                          onClick={() => setUserAiProvider(prov)}
+                          style={{
+                            padding: '5px 8px',
+                            borderRadius: '6px',
+                            fontSize: '11px',
+                            fontWeight: userAiProvider === prov ? 700 : 500,
+                            border: userAiProvider === prov ? '1px solid #6366f1' : '1px solid var(--border)',
+                            background: userAiProvider === prov ? 'rgba(99, 102, 241, 0.25)' : 'var(--bg2)',
+                            color: userAiProvider === prov ? '#fff' : 'var(--text2)',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {prov === 'auto' ? 'Auto (BYOK)' : prov === 'openai' ? 'OpenAI' : 'Claude'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* OpenAI Configuration */}
+                  {(userAiProvider === 'openai' || userAiProvider === 'auto') && (
+                    <div style={{
+                      background: 'var(--bg2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '6px',
+                      padding: '8px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '11px', fontWeight: 600, color: '#818cf8' }}>OpenAI Settings</span>
+                        <span style={{ fontSize: '9px', color: 'var(--text3)' }}>Direct BYOK</span>
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                        <label style={{ fontSize: '10px', color: 'var(--text2)' }}>Select Model</label>
+                        <select
+                          value={userOpenAiModel}
+                          onChange={(e) => setUserOpenAiModel(e.target.value)}
+                          style={{
+                            width: '100%',
+                            background: 'var(--bg3)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '6px',
+                            padding: '5px 8px',
+                            color: 'var(--text)',
+                            fontSize: '11px',
+                            outline: 'none',
+                          }}
+                        >
+                          {OPENAI_MODELS.map((m) => (
+                            <option key={m.id} value={m.id}>{m.label}</option>
+                          ))}
+                        </select>
+                        {userOpenAiModel === 'custom' && (
+                          <input
+                            type="text"
+                            value={userCustomOpenAiModel}
+                            onChange={(e) => setUserCustomOpenAiModel(e.target.value)}
+                            placeholder="Enter custom model ID (e.g. gpt-4o-2024-11-20)"
+                            style={{
+                              marginTop: '3px',
+                              width: '100%',
+                              background: 'var(--bg3)',
+                              border: '1px solid var(--border)',
+                              borderRadius: '6px',
+                              padding: '5px 8px',
+                              color: 'var(--text)',
+                              fontFamily: 'monospace',
+                              fontSize: '11px',
+                              outline: 'none',
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                        <label style={{ fontSize: '10px', color: 'var(--text2)' }}>OpenAI API Key</label>
+                        <input
+                          type="password"
+                          value={userOpenAiKey}
+                          onChange={(e) => setUserOpenAiKey(e.target.value)}
+                          placeholder="sk-..."
+                          style={{
+                            width: '100%',
+                            background: 'var(--bg3)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '6px',
+                            padding: '5px 8px',
+                            color: 'var(--text)',
+                            fontFamily: 'monospace',
+                            fontSize: '11px',
+                            outline: 'none',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Claude Configuration */}
+                  {(userAiProvider === 'claude' || userAiProvider === 'auto') && (
+                    <div style={{
+                      background: 'var(--bg2)',
+                      border: '1px solid var(--border)',
+                      borderRadius: '6px',
+                      padding: '8px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '11px', fontWeight: 600, color: '#c084fc' }}>Anthropic Claude Settings</span>
+                        <span style={{ fontSize: '9px', color: 'var(--text3)' }}>Direct BYOK</span>
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                        <label style={{ fontSize: '10px', color: 'var(--text2)' }}>Select Model</label>
+                        <select
+                          value={userClaudeModel}
+                          onChange={(e) => setUserClaudeModel(e.target.value)}
+                          style={{
+                            width: '100%',
+                            background: 'var(--bg3)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '6px',
+                            padding: '5px 8px',
+                            color: 'var(--text)',
+                            fontSize: '11px',
+                            outline: 'none',
+                          }}
+                        >
+                          {CLAUDE_MODELS.map((m) => (
+                            <option key={m.id} value={m.id}>{m.label}</option>
+                          ))}
+                        </select>
+                        {userClaudeModel === 'custom' && (
+                          <input
+                            type="text"
+                            value={userCustomClaudeModel}
+                            onChange={(e) => setUserCustomClaudeModel(e.target.value)}
+                            placeholder="Enter custom Claude model ID (e.g. claude-3-7-sonnet-20250219)"
+                            style={{
+                              marginTop: '3px',
+                              width: '100%',
+                              background: 'var(--bg3)',
+                              border: '1px solid var(--border)',
+                              borderRadius: '6px',
+                              padding: '5px 8px',
+                              color: 'var(--text)',
+                              fontFamily: 'monospace',
+                              fontSize: '11px',
+                              outline: 'none',
+                            }}
+                          />
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                        <label style={{ fontSize: '10px', color: 'var(--text2)' }}>Claude API Key</label>
+                        <input
+                          type="password"
+                          value={userClaudeKey}
+                          onChange={(e) => setUserClaudeKey(e.target.value)}
+                          placeholder="sk-ant-..."
+                          style={{
+                            width: '100%',
+                            background: 'var(--bg3)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '6px',
+                            padding: '5px 8px',
+                            color: 'var(--text)',
+                            fontFamily: 'monospace',
+                            fontSize: '11px',
+                            outline: 'none',
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Save & Apply Row */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
+                    <button
+                      type="button"
+                      onClick={handleSaveInlineModelSettings}
+                      style={{
+                        background: 'linear-gradient(135deg, var(--accent) 0%, #818cf8 100%)',
+                        border: 'none',
+                        borderRadius: '6px',
+                        color: '#fff',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        padding: '6px 14px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Save & Apply Model
+                    </button>
+
+                    {modelSaveFeedback && (
+                      <span style={{ fontSize: '11px', color: '#34d399', fontWeight: 600 }}>
+                        ✓ {modelSaveFeedback}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             {/* AI generate */}
             <button type="button" className={`ai-btn${isGenerating ? ' loading' : ''}`} onClick={generateAI} disabled={isGenerating || events.length === 0}>
               {isGenerating ? '⏳ Synthesizing Defect Analysis…' : '✨ Generate Full Defect Report with AI'}
@@ -2993,7 +3972,22 @@ export const SidePanel: React.FC = () => {
               }}>
                 <span style={{ fontSize: '15px' }}>✨</span>
                 <span style={{ fontSize: '11px', color: '#c7d2fe', lineHeight: 1.4 }}>
-                  <strong>AI Generated Defect Draft</strong> — Please review and edit the details below before submitting.
+                  <strong>AI Generated Defect Draft</strong>
+                  {lastUsedModelInfo && (
+                    <span style={{
+                      marginLeft: '6px',
+                      background: 'rgba(99, 102, 241, 0.25)',
+                      padding: '2px 6px',
+                      borderRadius: '4px',
+                      fontSize: '10px',
+                      fontFamily: 'monospace',
+                      color: '#e0e7ff',
+                      border: '1px solid rgba(99, 102, 241, 0.4)'
+                    }}>
+                      {lastUsedModelInfo.provider}: {lastUsedModelInfo.model}
+                    </span>
+                  )}
+                  {' '}— Please review and edit the details below before submitting.
                 </span>
               </div>
             )}
@@ -3004,68 +3998,68 @@ export const SidePanel: React.FC = () => {
             </div>
 
             <div className="form-group">
-                <label>Description</label>
-                <textarea rows={4} value={description} onChange={e => setDescription(e.target.value)} />
-              </div>
+              <label>Description</label>
+              <textarea rows={4} value={description} onChange={e => setDescription(e.target.value)} />
+            </div>
 
-              <div className="form-group" style={{ position: 'relative' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <label style={{ margin: 0 }}>Test Summary</label>
-                  <button
-                    type="button"
-                    onClick={copyLocalStepsToClipboard}
-                    style={{
-                      background: 'transparent',
-                      border: 'none',
-                      color: copiedSteps ? '#10b981' : 'var(--text3)',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      padding: 0,
-                      transition: 'all 0.2s'
-                    }}
-                    title="Copy steps to clipboard"
-                  >
-                    {copiedSteps ? (
-                      <>
-                        <svg style={{ width: 14, height: 14 }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path>
-                        </svg>
-                        <span style={{ fontSize: 11, color: '#10b981' }}>Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <svg style={{ width: 14, height: 14 }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3"></path>
-                        </svg>
-                        <span style={{ fontSize: 11, color: 'var(--text3)' }}>Copy</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <textarea rows={4} value={testSummary} onChange={e => setTestSummary(e.target.value)} placeholder="Steps for reproduction..." />
+            <div className="form-group" style={{ position: 'relative' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <label style={{ margin: 0 }}>Test Summary</label>
+                <button
+                  type="button"
+                  onClick={copyLocalStepsToClipboard}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: copiedSteps ? '#10b981' : 'var(--text3)',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: 0,
+                    transition: 'all 0.2s'
+                  }}
+                  title="Copy steps to clipboard"
+                >
+                  {copiedSteps ? (
+                    <>
+                      <svg style={{ width: 14, height: 14 }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7"></path>
+                      </svg>
+                      <span style={{ fontSize: 11, color: '#10b981' }}>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg style={{ width: 14, height: 14 }} fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2m0 0h2a2 2 0 012 2v3m2 4H10m0 0l3-3m-3 3l3 3"></path>
+                      </svg>
+                      <span style={{ fontSize: 11, color: 'var(--text3)' }}>Copy</span>
+                    </>
+                  )}
+                </button>
               </div>
+              <textarea rows={4} value={testSummary} onChange={e => setTestSummary(e.target.value)} placeholder="Steps for reproduction..." />
+            </div>
 
-              <div className="form-group">
-                <label>Expected Result</label>
-                <textarea rows={3} value={expectedResult} onChange={e => setExpectedResult(e.target.value)} placeholder="What should have happened?" />
-              </div>
+            <div className="form-group">
+              <label>Expected Result</label>
+              <textarea rows={3} value={expectedResult} onChange={e => setExpectedResult(e.target.value)} placeholder="What should have happened?" />
+            </div>
 
-              <div className="form-group">
-                <label>Actual Result</label>
-                <textarea rows={3} value={actualResult} onChange={e => setActualResult(e.target.value)} placeholder="What actually happened?" />
-              </div>
+            <div className="form-group">
+              <label>Actual Result</label>
+              <textarea rows={3} value={actualResult} onChange={e => setActualResult(e.target.value)} placeholder="What actually happened?" />
+            </div>
 
-              <div className="form-group">
-                <label className="form-label">URL</label>
-                <input className="form-input" placeholder="e.g. https://example.com/checkout" value={bugUrl} onChange={e => setBugUrl(e.target.value)} />
-              </div>
+            <div className="form-group">
+              <label className="form-label">URL</label>
+              <input className="form-input" placeholder="e.g. https://example.com/checkout" value={bugUrl} onChange={e => setBugUrl(e.target.value)} />
+            </div>
 
-              <div className="form-group">
-                <label className="form-label">Test Data Details</label>
-                <textarea rows={2} className="form-textarea" placeholder="e.g. Username: test@test.com" value={testData} onChange={e => setTestData(e.target.value)} />
-              </div>
+            <div className="form-group">
+              <label className="form-label">Test Data Details</label>
+              <textarea rows={2} className="form-textarea" placeholder="e.g. Username: test@test.com" value={testData} onChange={e => setTestData(e.target.value)} />
+            </div>
 
             <div className="form-group">
               <label className="form-label">Severity</label>
@@ -3095,7 +4089,7 @@ export const SidePanel: React.FC = () => {
                           e.stopPropagation();
                           deleteStep(idx);
                         }}>✕</div>
-                        <div 
+                        <div
                           className="main-badge"
                           title={isMain ? "Remove Main Image" : "Set as Main Image"}
                         >
@@ -3137,10 +4131,10 @@ export const SidePanel: React.FC = () => {
                         <option>Story</option>
                         <option>Improvement</option>
                       </select>
-                      <button 
-                        type="button" 
-                        className="dispatch-btn" 
-                        disabled={jiraSubmitting || events.length === 0 || !title} 
+                      <button
+                        type="button"
+                        className="dispatch-btn"
+                        disabled={jiraSubmitting || events.length === 0 || !title}
                         onClick={dispatchToJira}
                       >
                         {jiraSubmitting ? '⏳ Dispatching...' : '🎯 Dispatch to Jira'}
@@ -3171,10 +4165,10 @@ export const SidePanel: React.FC = () => {
                         <option>User Story</option>
                         <option>Feature</option>
                       </select>
-                      <button 
-                        type="button" 
-                        className="dispatch-btn" 
-                        disabled={azureSubmitting || events.length === 0 || !title} 
+                      <button
+                        type="button"
+                        className="dispatch-btn"
+                        disabled={azureSubmitting || events.length === 0 || !title}
                         onClick={dispatchToAzure}
                       >
                         {azureSubmitting ? '⏳ Dispatching...' : '⚡ Dispatch to Azure DevOps'}
@@ -3205,10 +4199,10 @@ export const SidePanel: React.FC = () => {
                         <option>#support</option>
                         <option>#general</option>
                       </select>
-                      <button 
-                        type="button" 
-                        className="dispatch-btn" 
-                        disabled={slackSubmitting || events.length === 0 || !title} 
+                      <button
+                        type="button"
+                        className="dispatch-btn"
+                        disabled={slackSubmitting || events.length === 0 || !title}
                         onClick={sendToSlack}
                       >
                         {slackSubmitting ? '⏳ Sending...' : '💬 Send to Slack'}
@@ -3225,6 +4219,21 @@ export const SidePanel: React.FC = () => {
 
               </div>
             </div>
+
+            {/* Repro Test & Bundle Export */}
+            <BugReproExportPanel
+              events={events}
+              screenshots={screenshots}
+              networkLogs={networkLogs}
+              consoleLogs={consoleLogs}
+              title={title}
+              severity={severity}
+              bugUrl={bugUrl}
+              description={description}
+              expectedResult={expectedResult}
+              actualResult={actualResult}
+              buildHtmlReport={exportAsHTML}
+            />
 
             {/* Export options */}
             <div className="form-group">

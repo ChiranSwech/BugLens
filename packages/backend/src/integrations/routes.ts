@@ -1,7 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate } from '../middleware/authenticate.js';
-import { config } from '../config.js';
+import { config, isProd } from '../config.js';
+import { assertSafeExternalUrl, escapeHtml, sanitizeHttpUrl } from '../utils/security.js';
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
@@ -48,6 +49,17 @@ const AzureSchema = z.object({
   workItemType: z.enum(['Bug', 'Task', 'User Story', 'Feature']).default('Bug'),
   priority: z.number().int().min(1).max(4).default(2),
   assignee: z.string().optional(),
+  url: z.string().optional(),
+  expectedResult: z.string().optional(),
+  actualResult: z.string().optional(),
+  testSummary: z.string().optional(),
+  steps: z.array(z.any()).optional(),
+  networkLogs: z.array(z.any()).optional(),
+  consoleLogs: z.array(z.any()).optional(),
+  storageSnapshot: z.any().optional(),
+  deviceFingerprint: z.any().optional(),
+  screenshot: z.string().optional(),
+  screenshots: z.array(z.string()).optional(),
   triageResult: z.any().optional(),
   userAzureOrg: z.string().optional(),
   userAzureProject: z.string().optional(),
@@ -296,61 +308,72 @@ function buildAzureHTMLDoc(data: {
 }) {
   let html = '';
   if (data.description) {
-    html += `<div>${data.description}</div><br/>`;
+    html += `<div>${escapeHtml(data.description)}</div><br/>`;
   }
   if (data.triageResult) {
     const tr = data.triageResult;
     html += `<div style="background:#f8fafc;border:1px solid #cbd5e1;padding:12px;border-radius:6px;margin-bottom:12px;">`;
     html += `<h3 style="color:#6366f1;margin-top:0;">🧠 AI Root Cause Triage</h3>`;
-    html += `<p><b>Component:</b> <span style="background:#6366f1;color:#fff;padding:2px 6px;border-radius:4px;">${tr.affectedComponent || 'N/A'}</span></p>`;
-    html += `<p><b>Root Cause:</b> ${tr.rootCause || 'N/A'}</p>`;
-    if (tr.technicalSummary) html += `<p><b>Technical Summary:</b> ${tr.technicalSummary}</p>`;
-    if (tr.suggestedFix) html += `<p style="color:#059669;"><b>💡 Recommended Fix:</b> ${tr.suggestedFix}</p>`;
+    html += `<p><b>Component:</b> <span style="background:#6366f1;color:#fff;padding:2px 6px;border-radius:4px;">${escapeHtml(tr.affectedComponent || 'N/A')}</span></p>`;
+    html += `<p><b>Root Cause:</b> ${escapeHtml(tr.rootCause || 'N/A')}</p>`;
+    if (tr.technicalSummary) html += `<p><b>Technical Summary:</b> ${escapeHtml(tr.technicalSummary)}</p>`;
+    if (tr.suggestedFix) html += `<p style="color:#059669;"><b>💡 Recommended Fix:</b> ${escapeHtml(tr.suggestedFix)}</p>`;
     html += `</div>`;
   }
   if (data.expectedResult || data.actualResult) {
     html += `<div>`;
-    if (data.expectedResult) html += `<p><b>Expected Result:</b> ${data.expectedResult}</p>`;
-    if (data.actualResult) html += `<p><b>Actual Result:</b> ${data.actualResult}</p>`;
+    if (data.expectedResult) html += `<p><b>Expected Result:</b> ${escapeHtml(data.expectedResult)}</p>`;
+    if (data.actualResult) html += `<p><b>Actual Result:</b> ${escapeHtml(data.actualResult)}</p>`;
     html += `</div>`;
   }
   if (data.url) {
-    html += `<p><b>Target URL:</b> <a href="${data.url}">${data.url}</a></p>`;
+    const safeUrl = sanitizeHttpUrl(data.url);
+    html += safeUrl
+      ? `<p><b>Target URL:</b> <a href="${escapeHtml(safeUrl)}">${escapeHtml(safeUrl)}</a></p>`
+      : `<p><b>Target URL:</b> ${escapeHtml(data.url)}</p>`;
   }
   if (data.steps && data.steps.length > 0) {
     html += `<h3>📋 Reproduction Steps</h3><ol>`;
     data.steps.forEach((s: any) => {
-      const action = (s.action_type || s.actionType || 'CLICK').toUpperCase();
-      const target = s.element_label || s.elementLabel || 'element';
+      const action = escapeHtml((s.action_type || s.actionType || 'CLICK').toUpperCase());
+      const target = escapeHtml(s.element_label || s.elementLabel || 'element');
       const val = s.value_masked || s.valueMasked;
       let text = `<b>${action}</b> on "${target}"`;
-      if (val && val !== '[REDACTED]') text += ` (Value: "${val}")`;
+      if (val && val !== '[REDACTED]') text += ` (Value: "${escapeHtml(val)}")`;
       html += `<li>${text}</li>`;
     });
     html += `</ol>`;
   } else if (data.testSummary) {
-    html += `<h3>📋 Reproduction Steps</h3><pre>${data.testSummary}</pre>`;
+    html += `<h3>📋 Reproduction Steps</h3><pre>${escapeHtml(data.testSummary)}</pre>`;
   }
   if (data.networkLogs && data.networkLogs.length > 0) {
     const failed = data.networkLogs.filter((l: any) => l.failed || (l.status && l.status >= 400));
     const targetLogs = failed.length > 0 ? failed : data.networkLogs.slice(0, 10);
     html += `<h3>🌐 Failed Network Requests</h3><pre style="background:#1e293b;color:#f8fafc;padding:10px;border-radius:6px;">`;
     targetLogs.forEach((l: any) => {
-      html += `[${l.method || 'GET'}] ${l.url} -> Status: ${l.status || 'FAILED'}\n`;
-      if (l.responseBody) html += `Payload: ${typeof l.responseBody === 'string' ? l.responseBody.slice(0, 300) : JSON.stringify(l.responseBody).slice(0, 300)}\n\n`;
+      html += `[${escapeHtml(l.method || 'GET')}] ${escapeHtml(l.url)} -> Status: ${escapeHtml(l.status || 'FAILED')}\n`;
+      if (l.responseBody) {
+        const snippet = typeof l.responseBody === 'string'
+          ? l.responseBody.slice(0, 300)
+          : JSON.stringify(l.responseBody).slice(0, 300);
+        html += `Payload: ${escapeHtml(snippet)}\n\n`;
+      }
     });
     html += `</pre>`;
   }
   if (data.consoleLogs && data.consoleLogs.length > 0) {
     html += `<h3>🚨 Console Logs</h3><pre style="background:#1e293b;color:#f8fafc;padding:10px;border-radius:6px;">`;
     data.consoleLogs.forEach((l: any) => {
-      html += typeof l === 'string' ? `${l}\n` : `[${(l.type || 'LOG').toUpperCase()}] ${l.text || l.message || JSON.stringify(l)}\n`;
+      const line = typeof l === 'string'
+        ? l
+        : `[${(l.type || 'LOG').toUpperCase()}] ${l.text || l.message || JSON.stringify(l)}`;
+      html += `${escapeHtml(line)}\n`;
     });
     html += `</pre>`;
   }
   if (data.deviceFingerprint) {
     const df = data.deviceFingerprint;
-    html += `<p style="font-size:11px;color:#64748b;">Device: OS: ${df.os || 'N/A'} | Browser: ${df.browser || 'N/A'} | Resolution: ${df.resolution || 'N/A'}</p>`;
+    html += `<p style="font-size:11px;color:#64748b;">Device: OS: ${escapeHtml(df.os || 'N/A')} | Browser: ${escapeHtml(df.browser || 'N/A')} | Resolution: ${escapeHtml(df.resolution || 'N/A')}</p>`;
   }
   return html;
 }
@@ -367,7 +390,8 @@ export async function integrationRoutes(app: FastifyInstance) {
     }
 
     const { title, description, severity, channel, bugUrl, stepCount, userSlackWebhook } = body.data;
-    const webhookUrl = userSlackWebhook?.trim() || config.SLACK_WEBHOOK_URL;
+    const customSlackWebhook = userSlackWebhook?.trim() || '';
+    const webhookUrl = customSlackWebhook || config.SLACK_WEBHOOK_URL;
     if (!webhookUrl) {
       return reply.status(503).send({
         type: 'https://buglens.ai/errors/not-configured',
@@ -375,6 +399,20 @@ export async function integrationRoutes(app: FastifyInstance) {
         status: 503,
         detail: 'Configure Slack Webhook URL in your Extension Settings or backend .env.',
       });
+    }
+
+    if (customSlackWebhook) {
+      try {
+        await assertSafeExternalUrl(customSlackWebhook, {
+          requireHttps: true,
+          allowedHosts: ['hooks.slack.com', 'hooks.slack-gov.com'],
+        });
+      } catch (err) {
+        return reply.status(400).send({
+          status: 400,
+          detail: `Invalid Slack Webhook URL: ${(err as Error).message}`,
+        });
+      }
     }
 
     const emoji = severityEmoji(severity);
@@ -419,6 +457,7 @@ export async function integrationRoutes(app: FastifyInstance) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(slackPayload),
+        redirect: 'error',
       });
 
       if (!resp.ok) {
@@ -450,13 +489,28 @@ export async function integrationRoutes(app: FastifyInstance) {
       userJiraUrl, userJiraEmail, userJiraToken, userJiraProject
     } = body.data;
 
-    let JIRA_BASE_URL = (userJiraUrl?.trim() || config.JIRA_BASE_URL).replace(/\/+$/, '');
+    const customJiraUrl = userJiraUrl?.trim() || '';
+    const customJiraEmail = userJiraEmail?.trim() || '';
+    const customJiraToken = userJiraToken?.trim() || '';
+    const customJiraProject = userJiraProject?.trim() || '';
+
+    // Never forward server-configured Jira credentials to a user-supplied Jira URL
+    if (customJiraUrl && (!customJiraEmail || !customJiraToken)) {
+      return reply.status(400).send({
+        type: 'https://buglens.ai/errors/invalid-jira-config',
+        title: 'Incomplete Jira credentials',
+        status: 400,
+        detail: 'When supplying a personal Jira URL, both personal Jira Email and Jira API Token are required.',
+      });
+    }
+
+    let JIRA_BASE_URL = (customJiraUrl || config.JIRA_BASE_URL).replace(/\/+$/, '');
     if (JIRA_BASE_URL && !JIRA_BASE_URL.startsWith('http://') && !JIRA_BASE_URL.startsWith('https://')) {
       JIRA_BASE_URL = `https://${JIRA_BASE_URL}`;
     }
-    const JIRA_EMAIL = userJiraEmail?.trim() || config.JIRA_EMAIL;
-    const JIRA_API_TOKEN = userJiraToken?.trim() || config.JIRA_API_TOKEN;
-    const JIRA_PROJECT_KEY = (userJiraProject?.trim() || config.JIRA_PROJECT_KEY).toUpperCase();
+    const JIRA_EMAIL = customJiraUrl ? customJiraEmail : (customJiraEmail || config.JIRA_EMAIL);
+    const JIRA_API_TOKEN = customJiraUrl ? customJiraToken : (customJiraToken || config.JIRA_API_TOKEN);
+    const JIRA_PROJECT_KEY = (customJiraProject || config.JIRA_PROJECT_KEY).toUpperCase();
 
     const missingKeys: string[] = [];
     if (!JIRA_BASE_URL) missingKeys.push('JIRA_BASE_URL');
@@ -471,6 +525,17 @@ export async function integrationRoutes(app: FastifyInstance) {
         status: 503,
         detail: `Missing Jira key(s): ${missingKeys.join(', ')}. Please configure your personal Jira credentials in Extension Settings or backend .env.`,
       });
+    }
+
+    if (customJiraUrl) {
+      try {
+        await assertSafeExternalUrl(JIRA_BASE_URL, { requireHttps: isProd });
+      } catch (err) {
+        return reply.status(400).send({
+          status: 400,
+          detail: `Invalid Jira URL: ${(err as Error).message}`,
+        });
+      }
     }
 
     const effectivePriority = priority ?? severityToJiraPriority(severity);
@@ -517,6 +582,7 @@ export async function integrationRoutes(app: FastifyInstance) {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(jiraPayload),
+        redirect: 'error',
       });
 
       if (!resp.ok) {
@@ -552,10 +618,14 @@ export async function integrationRoutes(app: FastifyInstance) {
               imageBuffer = Buffer.from(match[2], 'base64');
             }
           } else if (sc.startsWith('http://') || sc.startsWith('https://')) {
-            const imgResp = await fetch(sc);
-            if (imgResp.ok) {
+            await assertSafeExternalUrl(sc, { requireHttps: isProd });
+            const imgResp = await fetch(sc, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
+            const contentType = imgResp.headers.get('content-type') || '';
+            if (imgResp.ok && contentType.startsWith('image/')) {
               const arrayBuf = await imgResp.arrayBuffer();
-              imageBuffer = Buffer.from(arrayBuf);
+              if (arrayBuf.byteLength <= 10 * 1024 * 1024) {
+                imageBuffer = Buffer.from(arrayBuf);
+              }
             }
           }
 
@@ -564,13 +634,14 @@ export async function integrationRoutes(app: FastifyInstance) {
             const blob = new Blob([imageBuffer], { type: mimeType });
             form.append('file', blob, fileName);
 
-            const attachResp = await fetch(`${JIRA_BASE_URL}/rest/api/3/issue/${data.key}/attachments`, {
+            const attachResp = await fetch(`${JIRA_BASE_URL}/rest/api/3/issue/${encodeURIComponent(data.key)}/attachments`, {
               method: 'POST',
               headers: {
                 'Authorization': `Basic ${credentials}`,
                 'X-Atlassian-Token': 'no-check',
               },
               body: form,
+              redirect: 'error',
             });
 
             if (!attachResp.ok) {
@@ -604,11 +675,24 @@ export async function integrationRoutes(app: FastifyInstance) {
       return reply.status(400).send({ status: 400, errors: body.error.errors });
     }
 
-    const { title, description, severity, workItemType, priority, assignee, userAzureOrg, userAzureProject, userAzurePat } = body.data;
+    const { title, severity, workItemType, priority, assignee, userAzureOrg, userAzureProject, userAzurePat } = body.data;
 
-    const AZURE_ORG = userAzureOrg?.trim() || config.AZURE_ORG;
-    const AZURE_PROJECT = userAzureProject?.trim() || config.AZURE_PROJECT;
-    const AZURE_PAT = userAzurePat?.trim() || config.AZURE_PAT;
+    const customAzureOrg = userAzureOrg?.trim() || '';
+    const customAzureProject = userAzureProject?.trim() || '';
+    const customAzurePat = userAzurePat?.trim() || '';
+
+    if (customAzureOrg && !customAzurePat) {
+      return reply.status(400).send({
+        type: 'https://buglens.ai/errors/invalid-azure-config',
+        title: 'Incomplete Azure credentials',
+        status: 400,
+        detail: 'When supplying a personal Azure Organization, a personal Azure PAT is also required.',
+      });
+    }
+
+    const AZURE_ORG = customAzureOrg || config.AZURE_ORG;
+    const AZURE_PROJECT = customAzureProject || config.AZURE_PROJECT;
+    const AZURE_PAT = customAzureOrg ? customAzurePat : (customAzurePat || config.AZURE_PAT);
 
     const missingKeys: string[] = [];
     if (!AZURE_ORG) missingKeys.push('AZURE_ORG');
@@ -624,10 +708,18 @@ export async function integrationRoutes(app: FastifyInstance) {
       });
     }
 
+    if (!/^[a-zA-Z0-9._-]+$/.test(AZURE_ORG)) {
+      return reply.status(400).send({
+        status: 400,
+        detail: 'Invalid Azure DevOps organization identifier.',
+      });
+    }
+
     const effectivePriority = priority ?? severityToAzurePriority(severity);
+    const encodedOrg = encodeURIComponent(AZURE_ORG);
     const encodedType = encodeURIComponent(workItemType);
     const encodedProject = encodeURIComponent(AZURE_PROJECT);
-    const apiUrl = `https://dev.azure.com/${AZURE_ORG}/${encodedProject}/_apis/wit/workitems/$${encodedType}?api-version=7.1`;
+    const apiUrl = `https://dev.azure.com/${encodedOrg}/${encodedProject}/_apis/wit/workitems/$${encodedType}?api-version=7.1`;
 
     const patchDoc: Array<{ op: string; path: string; value: unknown }> = [
       { op: 'add', path: '/fields/System.Title', value: title },
@@ -651,6 +743,7 @@ export async function integrationRoutes(app: FastifyInstance) {
           'Accept': 'application/json',
         },
         body: JSON.stringify(patchDoc),
+        redirect: 'error',
       });
 
       if (!resp.ok) {

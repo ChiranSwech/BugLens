@@ -1,6 +1,16 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BugLensLogo } from '../components/BugLensLogo';
+import { SettingsTopBar, UnsavedSettingsDialog } from '../components/SettingsNavigation';
+import {
+  DEFAULT_EXTENSION_SETTINGS,
+  EXTENSION_SETTING_KEYS,
+  ExtensionSettingsState,
+  extractSettingsFromStorage,
+  hasUnsavedSettingsChanges,
+  normalizeSettingsForStorage,
+} from '../shared/settingsConfig';
+import { OPENAI_MODELS, CLAUDE_MODELS } from '../sidepanel/SidePanel';
 import './popup.css';
 
 type RecordingState = 'idle' | 'recording' | 'paused';
@@ -24,39 +34,51 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [isRestrictedPage, setIsRestrictedPage] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [userOpenAiKey, setUserOpenAiKey] = useState('');
-  const [userClaudeKey, setUserClaudeKey] = useState('');
-  const [userJiraUrl, setUserJiraUrl] = useState('');
-  const [userJiraEmail, setUserJiraEmail] = useState('');
-  const [userJiraToken, setUserJiraToken] = useState('');
-  const [userJiraProject, setUserJiraProject] = useState('');
-  const [userSlackWebhook, setUserSlackWebhook] = useState('');
-  const [userSlackChannel, setUserSlackChannel] = useState('');
-  const [userAzureOrg, setUserAzureOrg] = useState('');
-  const [userAzureProject, setUserAzureProject] = useState('');
-  const [userAzurePat, setUserAzurePat] = useState('');
+  const [settings, setSettings] = useState<ExtensionSettingsState>(DEFAULT_EXTENSION_SETTINGS);
+  const [savedSettings, setSavedSettings] = useState<ExtensionSettingsState>(DEFAULT_EXTENSION_SETTINGS);
+  const [showUnsavedPrompt, setShowUnsavedPrompt] = useState(false);
+
+  const {
+    userAiProvider,
+    userOpenAiModel,
+    userClaudeModel,
+    userCustomOpenAiModel,
+    userCustomClaudeModel,
+    userOpenAiKey,
+    userClaudeKey,
+    userJiraUrl,
+    userJiraEmail,
+    userJiraToken,
+    userJiraProject,
+    userSlackWebhook,
+    userSlackChannel,
+    userAzureOrg,
+    userAzureProject,
+    userAzurePat,
+  } = settings;
+
+  const updateSetting = useCallback(
+    <K extends keyof ExtensionSettingsState>(key: K, value: ExtensionSettingsState[K]) => {
+      setSettings((prev) => ({ ...prev, [key]: value }));
+    },
+    []
+  );
+
+  const hasUnsavedChanges = useMemo(
+    () => hasUnsavedSettingsChanges(settings, savedSettings),
+    [settings, savedSettings]
+  );
 
   useEffect(() => {
     // Immediately read persistent auth & BYOK state from chrome.storage.local
     chrome.storage.local.get([
       'accessToken', 'refreshToken', 'user',
       'currentSessionId', 'isPaused', 'stepCount',
-      'userOpenAiKey', 'userClaudeKey',
-      'userJiraUrl', 'userJiraEmail', 'userJiraToken', 'userJiraProject',
-      'userSlackWebhook', 'userSlackChannel',
-      'userAzureOrg', 'userAzureProject', 'userAzurePat'
+      ...EXTENSION_SETTING_KEYS,
     ], (res) => {
-      if (res.userOpenAiKey) setUserOpenAiKey(res.userOpenAiKey);
-      if (res.userClaudeKey) setUserClaudeKey(res.userClaudeKey);
-      if (res.userJiraUrl) setUserJiraUrl(res.userJiraUrl);
-      if (res.userJiraEmail) setUserJiraEmail(res.userJiraEmail);
-      if (res.userJiraToken) setUserJiraToken(res.userJiraToken);
-      if (res.userJiraProject) setUserJiraProject(res.userJiraProject);
-      if (res.userSlackWebhook) setUserSlackWebhook(res.userSlackWebhook);
-      if (res.userSlackChannel) setUserSlackChannel(res.userSlackChannel);
-      if (res.userAzureOrg) setUserAzureOrg(res.userAzureOrg);
-      if (res.userAzureProject) setUserAzureProject(res.userAzureProject);
-      if (res.userAzurePat) setUserAzurePat(res.userAzurePat);
+      const loaded = extractSettingsFromStorage(res);
+      setSettings(loaded);
+      setSavedSettings(loaded);
 
       if (res.accessToken || res.refreshToken) {
         setIsAuthenticated(true);
@@ -202,16 +224,65 @@ function App() {
     }
   }, [isRestrictedPage]);
 
-  const handleOpenSidePanel = useCallback(async () => {
+  const handleOpenSidePanel = useCallback(async (desiredTab?: string) => {
+    if (desiredTab) {
+      await chrome.storage.local.set({ buglens_desired_tab: desiredTab }).catch(() => {});
+    }
     try {
       const win = await chrome.windows.getCurrent();
       if (win.id) {
         await chrome.sidePanel.open({ windowId: win.id });
+        window.close();
+        return;
       }
     } catch {
-      await chrome.runtime.sendMessage({ type: 'OPEN_SIDE_PANEL' });
+      /* fallback */
     }
+    await chrome.runtime.sendMessage({ type: 'OPEN_SIDE_PANEL' });
+    window.close();
   }, []);
+
+  const handleStartLocalRecording = useCallback(async () => {
+    setError(null);
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = tabs[0];
+    if (!tab?.id) return;
+
+    if (isRestrictedPage) {
+      setError('Recording is not available on this page for security reasons.');
+      return;
+    }
+
+    try {
+      const sessionResponse = await chrome.runtime.sendMessage({ type: 'START_LOCAL_SESSION' });
+      if (sessionResponse?.sessionId) {
+        setRecordingState('recording');
+        setStepCount(0);
+        try {
+          await chrome.tabs.sendMessage(tab.id, {
+            type: 'START_RECORDING',
+            payload: { sid: sessionResponse.sessionId },
+          });
+        } catch {
+          try {
+            await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+            await new Promise((r) => setTimeout(r, 100));
+            await chrome.tabs.sendMessage(tab.id, {
+              type: 'START_RECORDING',
+              payload: { sid: sessionResponse.sessionId },
+            });
+          } catch (err) {
+            console.warn('[Popup] Content script messaging notice:', err);
+          }
+        }
+      } else {
+        setError(sessionResponse?.error ?? 'Unable to start local recording.');
+      }
+    } catch (err) {
+      console.error('[Popup] START_LOCAL_SESSION error:', err);
+      setError('Failed to start local recording session.');
+    }
+  }, [isRestrictedPage]);
 
   const handleStopRecording = useCallback(async () => {
     // 1. Immediately open SidePanel before any async tick to preserve User Gesture
@@ -247,20 +318,33 @@ function App() {
     }
   }, [recordingState]);
 
+  const handleOpenSettings = useCallback(() => {
+    setShowUnsavedPrompt(false);
+    setShowSettings(true);
+  }, []);
+
+  const handleDiscardAndBack = useCallback(() => {
+    setSettings(savedSettings);
+    setShowUnsavedPrompt(false);
+    setShowSettings(false);
+    setError(null);
+  }, [savedSettings]);
+
+  const handleBackFromSettings = useCallback(() => {
+    if (hasUnsavedChanges) {
+      setShowUnsavedPrompt(true);
+    } else {
+      setShowUnsavedPrompt(false);
+      setShowSettings(false);
+    }
+  }, [hasUnsavedChanges]);
+
   const handleSaveSettings = useCallback(() => {
-    chrome.storage.local.set({
-      userOpenAiKey: userOpenAiKey.trim(),
-      userClaudeKey: userClaudeKey.trim(),
-      userJiraUrl: userJiraUrl.trim(),
-      userJiraEmail: userJiraEmail.trim(),
-      userJiraToken: userJiraToken.trim(),
-      userJiraProject: userJiraProject.trim().toUpperCase(),
-      userSlackWebhook: userSlackWebhook.trim(),
-      userSlackChannel: userSlackChannel.trim(),
-      userAzureOrg: userAzureOrg.trim(),
-      userAzureProject: userAzureProject.trim(),
-      userAzurePat: userAzurePat.trim(),
-    }, () => {
+    const normalized = normalizeSettingsForStorage(settings);
+    chrome.storage.local.set(normalized, () => {
+      setSettings(normalized);
+      setSavedSettings(normalized);
+      setShowUnsavedPrompt(false);
       setShowSettings(false);
       setError(null);
       chrome.runtime.sendMessage({ type: 'GET_RECORDING_STATE' }, (response) => {
@@ -271,64 +355,174 @@ function App() {
         }
       });
     });
-  }, [
-    userOpenAiKey, userClaudeKey,
-    userJiraUrl, userJiraEmail, userJiraToken, userJiraProject,
-    userSlackWebhook, userSlackChannel,
-    userAzureOrg, userAzureProject, userAzurePat
-  ]);
+  }, [settings]);
 
   if (showSettings) {
     return (
-      <div className="popup-container" style={{ maxHeight: '520px', overflowY: 'auto' }}>
-        <header className="popup-header" style={{ borderBottom: '1px solid var(--border)', paddingBottom: '8px', marginBottom: '8px' }}>
-          <BugLensLogo size={20} showText={true} badge="SETTINGS" />
-        </header>
+      <div className="popup-container" style={{ maxHeight: '520px', overflowY: 'auto', paddingTop: 0 }}>
+        <SettingsTopBar
+          onBack={handleBackFromSettings}
+          hasUnsavedChanges={hasUnsavedChanges}
+          stickyBackground="var(--bg-primary)"
+        />
+        <UnsavedSettingsDialog
+          open={showUnsavedPrompt}
+          onSaveAndBack={handleSaveSettings}
+          onDiscardAndBack={handleDiscardAndBack}
+          onStay={() => setShowUnsavedPrompt(false)}
+        />
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', padding: '4px 0' }}>
           
-          <div style={{ paddingTop: '4px' }}>
-            <span style={{ fontSize: '10px', fontWeight: 700, color: '#818cf8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>🤖 AI Providers (BYOK)</span>
+          <div style={{ paddingTop: '4px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '10px', fontWeight: 700, color: '#818cf8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>🤖 AI Providers & Models (BYOK)</span>
+          </div>
+
+          {/* Provider Selection Tabs */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            <label className="field-label" style={{ fontSize: '10px', color: 'var(--text-muted)' }}>Active AI Provider</label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
+              {(['auto', 'openai', 'claude'] as const).map((prov) => (
+                <button
+                  key={prov}
+                  type="button"
+                  onClick={() => updateSetting('userAiProvider', prov)}
+                  style={{
+                    padding: '4px 6px',
+                    borderRadius: '6px',
+                    fontSize: '11px',
+                    fontWeight: userAiProvider === prov ? 700 : 500,
+                    border: userAiProvider === prov ? '1px solid #6366f1' : '1px solid var(--border)',
+                    background: userAiProvider === prov ? 'rgba(99, 102, 241, 0.25)' : 'var(--bg-secondary)',
+                    color: userAiProvider === prov ? '#fff' : 'var(--text-secondary)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {prov === 'auto' ? 'Auto (BYOK)' : prov === 'openai' ? 'OpenAI' : 'Claude'}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-            <div className="form-group" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <label className="field-label" style={{ fontSize: '10px', color: 'var(--text-muted)' }}>OpenAI API Key</label>
+            {/* OpenAI Block */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', background: 'var(--bg-secondary)', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '10px', fontWeight: 600, color: '#818cf8' }}>OpenAI</span>
+              <label className="field-label" style={{ fontSize: '9px', color: 'var(--text-muted)' }}>Model</label>
+              <select
+                value={userOpenAiModel}
+                onChange={(e) => updateSetting('userOpenAiModel', e.target.value)}
+                style={{
+                  width: '100%',
+                  background: 'var(--bg-primary)',
+                  border: '1px solid var(--border)',
+                  borderRadius: '4px',
+                  padding: '4px 6px',
+                  color: 'var(--text-primary)',
+                  fontSize: '10px',
+                  outline: 'none',
+                }}
+              >
+                {OPENAI_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>{m.label}</option>
+                ))}
+              </select>
+              {userOpenAiModel === 'custom' && (
+                <input
+                  type="text"
+                  value={userCustomOpenAiModel}
+                  onChange={(e) => updateSetting('userCustomOpenAiModel', e.target.value)}
+                  placeholder="Custom model ID..."
+                  style={{
+                    width: '100%',
+                    background: 'var(--bg-primary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
+                    color: 'var(--text-primary)',
+                    fontFamily: 'monospace',
+                    fontSize: '10px',
+                    outline: 'none',
+                  }}
+                />
+              )}
+              <label className="field-label" style={{ fontSize: '9px', color: 'var(--text-muted)', marginTop: '2px' }}>API Key</label>
               <input
                 type="password"
                 value={userOpenAiKey}
-                onChange={(e) => setUserOpenAiKey(e.target.value)}
+                onChange={(e) => updateSetting('userOpenAiKey', e.target.value)}
                 placeholder="sk-..."
                 style={{
                   width: '100%',
-                  background: 'var(--bg-secondary)',
+                  background: 'var(--bg-primary)',
                   border: '1px solid var(--border)',
-                  borderRadius: '6px',
-                  padding: '6px 10px',
+                  borderRadius: '4px',
+                  padding: '4px 6px',
                   color: 'var(--text-primary)',
                   fontFamily: 'monospace',
-                  fontSize: '11px',
-                  outline: 'none'
+                  fontSize: '10px',
+                  outline: 'none',
                 }}
               />
             </div>
-            <div className="form-group" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              <label className="field-label" style={{ fontSize: '10px', color: 'var(--text-muted)' }}>Claude API Key</label>
+
+            {/* Claude Block */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', background: 'var(--bg-secondary)', padding: '8px', borderRadius: '6px', border: '1px solid var(--border)' }}>
+              <span style={{ fontSize: '10px', fontWeight: 600, color: '#c084fc' }}>Anthropic Claude</span>
+              <label className="field-label" style={{ fontSize: '9px', color: 'var(--text-muted)' }}>Model</label>
+              <select
+                value={userClaudeModel}
+                onChange={(e) => updateSetting('userClaudeModel', e.target.value)}
+                style={{
+                  width: '100%',
+                  background: 'var(--bg-primary)',
+                  border: '1px solid var(--border)',
+                  borderRadius: '4px',
+                  padding: '4px 6px',
+                  color: 'var(--text-primary)',
+                  fontSize: '10px',
+                  outline: 'none',
+                }}
+              >
+                {CLAUDE_MODELS.map((m) => (
+                  <option key={m.id} value={m.id}>{m.label}</option>
+                ))}
+              </select>
+              {userClaudeModel === 'custom' && (
+                <input
+                  type="text"
+                  value={userCustomClaudeModel}
+                  onChange={(e) => updateSetting('userCustomClaudeModel', e.target.value)}
+                  placeholder="Custom model ID..."
+                  style={{
+                    width: '100%',
+                    background: 'var(--bg-primary)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '4px',
+                    padding: '4px 6px',
+                    color: 'var(--text-primary)',
+                    fontFamily: 'monospace',
+                    fontSize: '10px',
+                    outline: 'none',
+                  }}
+                />
+              )}
+              <label className="field-label" style={{ fontSize: '9px', color: 'var(--text-muted)', marginTop: '2px' }}>API Key</label>
               <input
                 type="password"
                 value={userClaudeKey}
-                onChange={(e) => setUserClaudeKey(e.target.value)}
+                onChange={(e) => updateSetting('userClaudeKey', e.target.value)}
                 placeholder="sk-ant-..."
                 style={{
                   width: '100%',
-                  background: 'var(--bg-secondary)',
+                  background: 'var(--bg-primary)',
                   border: '1px solid var(--border)',
-                  borderRadius: '6px',
-                  padding: '6px 10px',
+                  borderRadius: '4px',
+                  padding: '4px 6px',
                   color: 'var(--text-primary)',
                   fontFamily: 'monospace',
-                  fontSize: '11px',
-                  outline: 'none'
+                  fontSize: '10px',
+                  outline: 'none',
                 }}
               />
             </div>
@@ -343,7 +537,7 @@ function App() {
             <input
               type="text"
               value={userJiraUrl}
-              onChange={(e) => setUserJiraUrl(e.target.value)}
+              onChange={(e) => updateSetting('userJiraUrl', e.target.value)}
               placeholder="https://yourcompany.atlassian.net"
               style={{
                 width: '100%',
@@ -365,7 +559,7 @@ function App() {
               <input
                 type="email"
                 value={userJiraEmail}
-                onChange={(e) => setUserJiraEmail(e.target.value)}
+                onChange={(e) => updateSetting('userJiraEmail', e.target.value)}
                 placeholder="you@company.com"
                 style={{
                   width: '100%',
@@ -384,7 +578,7 @@ function App() {
               <input
                 type="text"
                 value={userJiraProject}
-                onChange={(e) => setUserJiraProject(e.target.value)}
+                onChange={(e) => updateSetting('userJiraProject', e.target.value)}
                 placeholder="KAN"
                 style={{
                   width: '100%',
@@ -407,7 +601,7 @@ function App() {
             <input
               type="password"
               value={userJiraToken}
-              onChange={(e) => setUserJiraToken(e.target.value)}
+              onChange={(e) => updateSetting('userJiraToken', e.target.value)}
               placeholder="ATATT3xFfGF0..."
               style={{
                 width: '100%',
@@ -433,7 +627,7 @@ function App() {
               <input
                 type="password"
                 value={userSlackWebhook}
-                onChange={(e) => setUserSlackWebhook(e.target.value)}
+                onChange={(e) => updateSetting('userSlackWebhook', e.target.value)}
                 placeholder="https://hooks.slack.com/services/..."
                 style={{
                   width: '100%',
@@ -453,7 +647,7 @@ function App() {
               <input
                 type="text"
                 value={userSlackChannel}
-                onChange={(e) => setUserSlackChannel(e.target.value)}
+                onChange={(e) => updateSetting('userSlackChannel', e.target.value)}
                 placeholder="#bugs"
                 style={{
                   width: '100%',
@@ -479,7 +673,7 @@ function App() {
               <input
                 type="text"
                 value={userAzureOrg}
-                onChange={(e) => setUserAzureOrg(e.target.value)}
+                onChange={(e) => updateSetting('userAzureOrg', e.target.value)}
                 placeholder="my-org"
                 style={{
                   width: '100%',
@@ -498,7 +692,7 @@ function App() {
               <input
                 type="text"
                 value={userAzureProject}
-                onChange={(e) => setUserAzureProject(e.target.value)}
+                onChange={(e) => updateSetting('userAzureProject', e.target.value)}
                 placeholder="my-project"
                 style={{
                   width: '100%',
@@ -519,7 +713,7 @@ function App() {
             <input
               type="password"
               value={userAzurePat}
-              onChange={(e) => setUserAzurePat(e.target.value)}
+              onChange={(e) => updateSetting('userAzurePat', e.target.value)}
               placeholder="PAT Token..."
               style={{
                 width: '100%',
@@ -538,7 +732,7 @@ function App() {
           <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
             <button
               className="btn"
-              onClick={() => setShowSettings(false)}
+              onClick={handleDiscardAndBack}
               style={{ background: 'var(--bg-secondary)', border: '1px solid var(--border)', color: 'var(--text-secondary)' }}
             >
               Cancel
@@ -570,11 +764,11 @@ function App() {
     );
   }
 
-  if (!isAuthenticated) {
+  if (!isAuthenticated && recordingState === 'idle') {
     return (
       <div className="popup-container auth-screen" style={{ position: 'relative' }}>
         <button
-          onClick={() => setShowSettings(true)}
+          onClick={handleOpenSettings}
           style={{ position: 'absolute', top: 12, right: 12, background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', display: 'flex', padding: 0 }}
           title="Settings"
           id="auth-settings-btn"
@@ -586,7 +780,7 @@ function App() {
         </button>
         <div className="logo" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', margin: '0 auto 12px auto' }}>
           <BugLensLogo size={52} showText={true} showSubtitle={true} />
-          <p style={{ marginTop: '6px' }}>Enterprise Bug Capture</p>
+          <p style={{ marginTop: '6px' }}>Enterprise Bug Capture &amp; Smart Inspector</p>
         </div>
         {error && (
           <div className="error-banner" style={{ margin: '0 0 14px 0', fontSize: '11px', textAlign: 'left' }}>
@@ -603,6 +797,25 @@ function App() {
           </svg>
           Continue with Google
         </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--border)' }}>
+          <button
+            className="btn btn-panel"
+            onClick={() => handleOpenSidePanel('inspect')}
+            id="open-inspector-local-btn"
+            style={{ width: '100%' }}
+          >
+            🎯 Open Smart Inspector
+          </button>
+          <button
+            className="btn"
+            onClick={handleStartLocalRecording}
+            id="start-local-recording-btn"
+            disabled={isRestrictedPage}
+            style={{ width: '100%', background: 'var(--bg-secondary)', border: '1px solid var(--border)', color: 'var(--text-primary)' }}
+          >
+            ● Record Locally (No Sign-in)
+          </button>
+        </div>
       </div>
     );
   }
@@ -615,7 +828,7 @@ function App() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           {isOffline && <span className="offline-badge" title="Offline — events queued">⚡ Offline</span>}
           <button
-            onClick={() => setShowSettings(true)}
+            onClick={handleOpenSettings}
             style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', display: 'flex', padding: 0 }}
             title="Settings"
             id="popup-settings-btn"
@@ -699,16 +912,25 @@ function App() {
         )}
       </div>
 
-      {/* Side panel shortcut */}
-      {recordingState !== 'idle' && (
-        <button className="btn btn-panel" onClick={handleOpenSidePanel} id="open-panel-btn">
-          📋 Open Review Panel
+      {/* Side panel & Inspector shortcuts */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' }}>
+        {recordingState !== 'idle' && (
+          <button className="btn btn-panel" onClick={() => handleOpenSidePanel()} id="open-panel-btn">
+            📋 Open Review Panel
+          </button>
+        )}
+        <button
+          className="btn btn-panel"
+          onClick={() => handleOpenSidePanel('inspect')}
+          id="open-inspector-btn"
+        >
+          🎯 Open Smart Inspector
         </button>
-      )}
+      </div>
 
       {/* Hotkey hints */}
       <div className="hotkey-hint">
-        <kbd>Ctrl+I</kbd> screenshot &nbsp;·&nbsp; <kbd>Ctrl+Shift+P</kbd> pause
+        <kbd>Ctrl+I</kbd> shot · <kbd>Ctrl+Shift+P</kbd> pause · <kbd>Alt+Shift+F</kbd> freeze
       </div>
     </div>
   );

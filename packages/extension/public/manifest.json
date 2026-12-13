@@ -58,6 +58,13 @@
         "mac": "Command+Shift+P"
       },
       "description": "Pause or resume the current recording session"
+    },
+    "freeze-inspector": {
+      "suggested_key": {
+        "default": "Alt+Shift+F",
+        "mac": "Alt+Shift+F"
+      },
+      "description": "Freeze or resume Smart Element Inspector on transient UI"
     }
   },
   "content_scripts": [

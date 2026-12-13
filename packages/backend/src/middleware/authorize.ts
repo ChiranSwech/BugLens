@@ -17,8 +17,9 @@ const ROLE_HIERARCHY: Record<UserRole, number> = {
 export function authorize(minRole: UserRole) {
   return async function (request: FastifyRequest, reply: FastifyReply): Promise<void> {
     const userRole = request.user?.role;
+    const userLevel = userRole ? ROLE_HIERARCHY[userRole] : undefined;
 
-    if (!userRole || ROLE_HIERARCHY[userRole] < ROLE_HIERARCHY[minRole]) {
+    if (userLevel === undefined || userLevel < ROLE_HIERARCHY[minRole]) {
       return reply.status(403).send({
         type: 'https://buglens.app/errors/forbidden',
         title: 'Insufficient permissions',
